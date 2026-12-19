@@ -1,15 +1,9 @@
-# PulseGram Security Rules Reference
+# PulseGram Zero-Trust Security Rules
 
-PulseGram enforces zero-trust owner-isolated access control in `firestore.rules` (deployed to the provisioned Cloud Firestore Enterprise database).
+PulseGram uses real multi-user Firestore collections protected by `firestore.rules` (designed for Firebase Spark $0 tier):
 
-## Core Guarantees
-1. **Default Deny Catch-All**: `match /{document=**} { allow read, write: if false; }` blocks any unconfigured path.
-2. **Strict Authentication**: Every read and write requires `request.auth != null` (Google Sign-In via Jetpack Credential Manager) and `request.auth.uid == userId`.
-3. **PII Isolation**: User email and preferences live solely inside `/users/{userId}` with `allow list: if false;` and owner-only `get`.
-4. **Schema & Bounds Validation**: Every `create` and `update` invokes `isValid[Entity](request.resource.data)` enforcing strict key allowlists (`hasAll`/`hasOnly`), field types, string size caps, enum allowlists (`sent | delivered | seen`), non-negative counters, and `createdAt <= request.time`.
-5. **Immutable Audit Fields & Action-Based Updates**: `userId`, `chatId`, `postId`, and `createdAt` cannot be mutated after creation; updates restrict `affectedKeys().hasOnly(...)` to exact action transitions (e.g., liking a post, marking a message seen, reacting with an emoji, or marking a status viewed).
-
-## Testing Locally
-```bash
-FIRESTORE_EMULATOR_HOST="127.0.0.1:8085" node --test firestore.test.js
-```
+1. **Private User Records (`/users/{userId}`)**: Owner-only `get` (no `list`) isolates raw `email`, `fcmToken`, `biometricLock`, `ghostMode`, and `darkTheme`, alongside private `/following` and `/saved_posts` subcollections.
+2. **Discoverable Public Profiles (`/public_profiles/{profileId}`)**: Exposes zero raw emails (`emailHash` uses SHA-256 for exact email discovery), supports compressed `avatarBase64` & `bannerBase64`, enforces `discoverable == true` on queries, and protects `followersCount` with atomic `existsAfter` verification against `/followers/{followerId}`.
+3. **1-on-1 & Group Chats (`/chats/{chatId}` & `/messages/{messageId}`)**: Strictly restricted to UIDs present in `participantIds`. Supports compressed photos and size-capped AAC voice notes (`audioBase64` / `audioUrl`, `audioDurationSec`). Only `adminIds` can rename groups or add/remove other members; any member can leave a group cleanly.
+4. **WebRTC 1-on-1 Call Signaling (`/calls/{callId}` & `/candidates/{candidateId}`)**: Strictly restricted to the two UIDs in `participantIds` (`callerId` and `calleeId`), preventing unauthorized eavesdropping on SDP offers/answers or ICE candidates.
+5. **Shared Feed Posts (`/posts/{postId}`) & 24h Statuses (`/statuses/{statusId}`)**: Signed-in users can create their own content, like/comment on posts, and record status views (skipped automatically when Ghost Mode is ON), while only the original `authorId` can delete their posts or statuses.

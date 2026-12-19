@@ -3,36 +3,103 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
+import android.os.Build
 import android.util.Base64
 import android.util.LruCache
-import androidx.annotation.DrawableRes
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
-import com.example.R
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import java.security.MessageDigest
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 object ImageUtils {
-    private val bitmapCache = object : LruCache<String, ImageBitmap>(24) {}
+    private val bitmapCache = object : LruCache<String, ImageBitmap>(64) {}
 
-    @DrawableRes
-    fun drawableForKey(key: String): Int? = when (key) {
-        "tokyo_neon" -> R.drawable.img_post_tokyo_neon_1797676976806
-        "coffee_studio" -> R.drawable.img_post_coffee_studio_1797676977731
-        "alpine_dawn" -> R.drawable.img_post_alpine_dawn_1797676978309
-        "vinyl_lounge" -> R.drawable.img_post_vinyl_lounge_1797676978346
-        else -> null
+    fun sha256Hex(input: String): String {
+        val normalized = input.trim().lowercase()
+        if (normalized.isEmpty()) return ""
+        val digest = MessageDigest.getInstance("SHA-256").digest(normalized.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
     }
 
+    fun normalizeHandle(raw: String): String =
+        raw.trim()
+            .removePrefix("@")
+            .lowercase()
+            .replace(Regex("[^a-z0-9_]+"), "_")
+            .trim('_')
+            .take(28)
+
+    private fun webpFormat(): Bitmap.CompressFormat =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Bitmap.CompressFormat.WEBP_LOSSY
+        } else {
+            @Suppress("DEPRECATION")
+            Bitmap.CompressFormat.WEBP
+        }
+
+    /**
+     * Compresses an image [uri] using the exact clarity and Base64 budget defined by [preset].
+     * Guarantees the returned Base64 string is strictly <= [preset.maxBase64Chars].
+     */
     suspend fun compressUriToBase64(
         context: Context,
         uri: Uri,
-        maxDimension: Int = 720,
-        quality: Int = 72
+        preset: ImagePreset
+    ): String? = compressInternal(
+        context = context,
+        uri = uri,
+        maxDimension = preset.maxDimension,
+        initialQuality = preset.initialQuality,
+        minQuality = preset.minQuality,
+        minDimension = preset.minDimension,
+        maxBase64Chars = preset.maxBase64Chars
+    )
+
+    /**
+     * Backwards-compatible overload that enforces Base64-aware adaptive WebP compression.
+     */
+    suspend fun compressUriToBase64(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int = ImagePreset.CHAT_PHOTO.maxDimension,
+        quality: Int = ImagePreset.CHAT_PHOTO.initialQuality,
+        maxBytes: Int = when {
+            maxDimension <= 420 -> MediaBudget.MAX_AVATAR_RAW_BYTES
+            else -> MediaBudget.MAX_CHAT_IMAGE_RAW_BYTES
+        }
+    ): String? {
+        val maxBase64 = MediaBudget.base64LengthFor(maxBytes)
+            .coerceAtMost(MediaBudget.MAX_CHAT_IMAGE_BASE64_CHARS)
+        return compressInternal(
+            context = context,
+            uri = uri,
+            maxDimension = maxDimension.coerceAtLeast(128),
+            initialQuality = quality.coerceIn(45, 92),
+            minQuality = 36,
+            minDimension = if (maxDimension <= 420) 128 else 320,
+            maxBase64Chars = maxBase64
+        )
+    }
+
+    private suspend fun compressInternal(
+        context: Context,
+        uri: Uri,
+        maxDimension: Int,
+        initialQuality: Int,
+        minQuality: Int,
+        minDimension: Int,
+        maxBase64Chars: Int
     ): String? = withContext(Dispatchers.IO) {
+        val maxRawBytes = MediaBudget.maxRawBytesForBase64(maxBase64Chars)
+        if (maxRawBytes <= 0) return@withContext null
+
         try {
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             context.contentResolver.openInputStream(uri)?.use { stream ->
@@ -42,48 +109,225 @@ object ImageUtils {
             val srcHeight = bounds.outHeight
             if (srcWidth <= 0 || srcHeight <= 0) return@withContext null
 
+            val exifOrientation = readExifOrientation(context, uri)
+
+            // Subsample cleanly during decode so huge camera images never spike heap memory
             var sampleSize = 1
             while (max(srcWidth / sampleSize, srcHeight / sampleSize) > maxDimension * 2) {
                 sampleSize *= 2
             }
 
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+            val decodeOpts = BitmapFactory.Options().apply {
+                inSampleSize = sampleSize
+                inPreferredConfig = Bitmap.Config.ARGB_8888
+            }
             val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
                 BitmapFactory.decodeStream(stream, null, decodeOpts)
             } ?: return@withContext null
 
-            val scale = maxDimension.toFloat() / max(decoded.width, decoded.height).toFloat()
-            val scaled = if (scale < 1f) {
-                Bitmap.createScaledBitmap(
-                    decoded,
-                    (decoded.width * scale).toInt().coerceAtLeast(1),
-                    (decoded.height * scale).toInt().coerceAtLeast(1),
-                    true
-                )
+            val oriented = applyExifOrientation(decoded, exifOrientation)
+            if (oriented !== decoded) decoded.recycle()
+
+            val baseScale = maxDimension.toFloat() / max(oriented.width, oriented.height).toFloat()
+            var workingBitmap = if (baseScale < 1f) {
+                scaleBitmap(oriented, baseScale).also {
+                    if (it !== oriented) oriented.recycle()
+                }
             } else {
-                decoded
+                oriented
             }
 
+            val webp = webpFormat()
             val output = ByteArrayOutputStream()
-            scaled.compress(Bitmap.CompressFormat.JPEG, quality, output)
-            var bytes = output.toByteArray()
-            if (bytes.size > 220_000) {
-                output.reset()
-                scaled.compress(Bitmap.CompressFormat.JPEG, 52, output)
-                bytes = output.toByteArray()
-            }
-            if (scaled !== decoded) decoded.recycle()
-            scaled.recycle()
+            var chosenBytes: ByteArray? = null
 
-            Base64.encodeToString(bytes, Base64.NO_WRAP)
+            // Phase 1: Preserve maximum resolution and binary-search the highest crisp WebP quality
+            // that fits within the exact Base64 cap. Step down resolution smoothly only when needed.
+            var keepScaling = true
+            while (keepScaling) {
+                val bestAtScale = findHighestQualityUnderLimit(
+                    bitmap = workingBitmap,
+                    format = webp,
+                    lowQ = minQuality,
+                    highQ = initialQuality,
+                    maxRawBytes = maxRawBytes,
+                    output = output
+                )
+                if (bestAtScale != null) {
+                    chosenBytes = bestAtScale
+                    break
+                }
+
+                val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
+                if (currentMaxSide <= minDimension) {
+                    keepScaling = false
+                } else {
+                    val nextTarget = (currentMaxSide * 0.85f).roundToInt().coerceAtLeast(minDimension)
+                    val factor = nextTarget.toFloat() / currentMaxSide.toFloat()
+                    val resized = scaleBitmap(workingBitmap, factor)
+                    if (resized !== workingBitmap) workingBitmap.recycle()
+                    workingBitmap = resized
+                }
+            }
+
+            // Phase 2: Guaranteed upper-bound fallback for extreme high-entropy/noisy images.
+            // Compares WebP lossy and JPEG at progressively tighter quality/size until strictly <= cap.
+            if (chosenBytes == null) {
+                val emergencyQualities = intArrayOf(34, 26, 18, 12)
+                outer@ while (true) {
+                    for (q in emergencyQualities) {
+                        val candidate = encodeSmallerFormat(workingBitmap, webp, q, output)
+                        if (candidate.size <= maxRawBytes) {
+                            chosenBytes = candidate
+                            break@outer
+                        }
+                    }
+                    val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
+                    if (currentMaxSide <= 48) {
+                        val lastTry = encodeSmallerFormat(workingBitmap, webp, 10, output)
+                        chosenBytes = lastTry
+                        break
+                    }
+                    val nextBitmap = scaleBitmap(workingBitmap, 0.80f)
+                    if (nextBitmap === workingBitmap) {
+                        chosenBytes = encodeSmallerFormat(workingBitmap, webp, 10, output)
+                        break
+                    }
+                    workingBitmap.recycle()
+                    workingBitmap = nextBitmap
+                }
+            }
+
+            workingBitmap.recycle()
+
+            val encoded = Base64.encodeToString(chosenBytes, Base64.NO_WRAP)
+            if (encoded.length > maxBase64Chars) null else encoded
         } catch (_: Exception) {
             null
         }
     }
 
+    private fun readExifOrientation(context: Context, uri: Uri): Int = try {
+        context.contentResolver.openInputStream(uri)?.use { stream ->
+            ExifInterface(stream).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } ?: ExifInterface.ORIENTATION_NORMAL
+    } catch (_: Exception) {
+        ExifInterface.ORIENTATION_NORMAL
+    }
+
+    private fun applyExifOrientation(bitmap: Bitmap, orientation: Int): Bitmap {
+        val matrix = Matrix()
+        when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+            ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+            ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+            ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+            ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+            ExifInterface.ORIENTATION_TRANSPOSE -> {
+                matrix.postRotate(90f)
+                matrix.postScale(-1f, 1f)
+            }
+            ExifInterface.ORIENTATION_TRANSVERSE -> {
+                matrix.postRotate(270f)
+                matrix.postScale(-1f, 1f)
+            }
+            else -> return bitmap
+        }
+        return try {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (_: Exception) {
+            bitmap
+        }
+    }
+
+    private fun scaleBitmap(source: Bitmap, factor: Float): Bitmap {
+        val targetW = (source.width * factor).roundToInt().coerceAtLeast(1)
+        val targetH = (source.height * factor).roundToInt().coerceAtLeast(1)
+        if (targetW == source.width && targetH == source.height) return source
+        return Bitmap.createScaledBitmap(source, targetW, targetH, true)
+    }
+
+    /**
+     * Binary-searches `[lowQ, highQ]` for the highest visual quality whose encoded bytes
+     * fit strictly within [maxRawBytes]. Returns `null` if even [lowQ] exceeds the budget.
+     */
+    private fun findHighestQualityUnderLimit(
+        bitmap: Bitmap,
+        format: Bitmap.CompressFormat,
+        lowQ: Int,
+        highQ: Int,
+        maxRawBytes: Int,
+        output: ByteArrayOutputStream
+    ): ByteArray? {
+        val highBytes = encodeWithFallback(bitmap, format, highQ, output)
+        if (highBytes.size <= maxRawBytes) return highBytes
+
+        val lowBytes = encodeSmallerFormat(bitmap, format, lowQ, output)
+        if (lowBytes.size > maxRawBytes) return null
+
+        var bestBytes = lowBytes
+        var lo = lowQ + 1
+        var hi = highQ - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            val midBytes = encodeWithFallback(bitmap, format, mid, output)
+            if (midBytes.size <= maxRawBytes) {
+                bestBytes = midBytes
+                lo = mid + 1
+            } else {
+                hi = mid - 1
+            }
+        }
+        return bestBytes
+    }
+
+    private fun encodeWithFallback(
+        bitmap: Bitmap,
+        format: Bitmap.CompressFormat,
+        quality: Int,
+        output: ByteArrayOutputStream
+    ): ByteArray {
+        output.reset()
+        val ok = bitmap.compress(format, quality, output)
+        if (!ok || output.size() == 0) {
+            output.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+        }
+        return output.toByteArray()
+    }
+
+    private fun encodeSmallerFormat(
+        bitmap: Bitmap,
+        preferredFormat: Bitmap.CompressFormat,
+        quality: Int,
+        output: ByteArrayOutputStream
+    ): ByteArray {
+        val webpBytes = encodeWithFallback(bitmap, preferredFormat, quality, output)
+        if (preferredFormat == Bitmap.CompressFormat.JPEG) return webpBytes
+        output.reset()
+        bitmap.compress(Bitmap.CompressFormat.JPEG, quality, output)
+        val jpegBytes = output.toByteArray()
+        return if (jpegBytes.isNotEmpty() && jpegBytes.size < webpBytes.size) jpegBytes else webpBytes
+    }
+
+    private fun cacheKeyFor(base64: String): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(base64.toByteArray(Charsets.UTF_8))
+        return buildString(20) {
+            append(base64.length)
+            append('_')
+            for (i in 0 until 8) {
+                append("%02x".format(digest[i]))
+            }
+        }
+    }
+
     fun decodeBase64Image(base64: String): ImageBitmap? {
         if (base64.isBlank()) return null
-        val cacheKey = "${base64.length}_${base64.take(24)}"
+        val cacheKey = cacheKeyFor(base64)
         bitmapCache.get(cacheKey)?.let { return it }
         return try {
             val bytes = Base64.decode(base64, Base64.DEFAULT)

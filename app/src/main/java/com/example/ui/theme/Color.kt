@@ -49,3 +49,12 @@ val StatusGradients: List<List<Color>> = listOf(
     listOf(Color(0xFF11998E), Color(0xFF38EF7D)),
     listOf(Color(0xFFFF512F), Color(0xFFDD2476))
 )
+
+val ChatTagColors: List<Color> = listOf(
+    PulseEmerald,
+    SeenBlue,
+    PulseViolet,
+    PulseAmber,
+    PulseCoral,
+    OnlineGreen
+)

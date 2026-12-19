@@ -4,6 +4,9 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -12,6 +15,8 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,17 +31,23 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material.icons.filled.VisibilityOff
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -57,6 +68,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -66,10 +78,15 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -79,9 +96,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.PublicProfile
 import com.example.data.StatusStory
-import com.example.data.UserProfile
+import com.example.ui.components.GhostToggleChip
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.StoryRingState
@@ -93,22 +112,29 @@ import com.example.ui.theme.StatusGradients
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun StatusTabScreen(
-    profile: UserProfile?,
+    myProfile: PublicProfile?,
     statuses: List<StatusStory>,
+    directory: List<PublicProfile>,
     currentUserId: String,
+    ghostModeEnabled: Boolean,
+    onToggleGhostMode: (Boolean) -> Unit,
     onCreateStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit
 ) {
+    val directoryById = remember(directory) { directory.associateBy { it.userId } }
     val myStatuses = remember(statuses, currentUserId) {
         statuses.filter { it.authorId == currentUserId }
     }
     val peerGroups = remember(statuses, currentUserId) {
         statuses.filter { it.authorId != currentUserId }.groupBy { it.authorId }
     }
-    val recentGroups = peerGroups.filterValues { list -> list.any { !it.viewedByMe } }
-    val viewedGroups = peerGroups.filterValues { list -> list.all { it.viewedByMe } }
+    val recentGroups = peerGroups.filterValues { list -> list.any { currentUserId !in it.viewerIds } }
+    val viewedGroups = peerGroups.filterValues { list -> list.all { currentUserId in it.viewerIds } }
+    var showAnalyticsSheet by remember { mutableStateOf(false) }
+    var selectedAnalyticsIdx by remember { mutableIntStateOf(0) }
 
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
         LazyColumn(
@@ -125,26 +151,37 @@ fun StatusTabScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "24h Status",
                             style = MaterialTheme.typography.headlineSmall,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Stories disappear after 24 hours",
+                            text = if (ghostModeEnabled) "Ghost Mode ON — view stealthily"
+                            else "Disappears after 24 hours",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = if (ghostModeEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    Button(
-                        onClick = onCreateStatusClick,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.testTag("create_status_button")
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("New Status")
+                        GhostToggleChip(
+                            ghostModeEnabled = ghostModeEnabled,
+                            onToggle = onToggleGhostMode
+                        )
+                        Button(
+                            onClick = onCreateStatusClick,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("create_status_button")
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text("New")
+                        }
                     }
                 }
             }
@@ -167,9 +204,9 @@ fun StatusTabScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         PulseAvatar(
-                            name = profile?.displayName ?: "You",
-                            avatarKey = "teal",
-                            avatarBase64 = profile?.avatarBase64 ?: "",
+                            name = myProfile?.displayName ?: "You",
+                            colorSeed = currentUserId,
+                            avatarBase64 = myProfile?.avatarBase64 ?: "",
                             size = 56.dp,
                             ringState = if (myStatuses.isNotEmpty()) StoryRingState.UNSEEN else StoryRingState.NONE
                         )
@@ -181,15 +218,57 @@ fun StatusTabScreen(
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = if (myStatuses.isEmpty()) "Tap to add a text or photo status"
-                                else "${myStatuses.size} active • ${myStatuses.sumOf { it.viewerNames.size }} views",
+                                text = when {
+                                    myStatuses.isEmpty() -> "Tap to add a text or photo status"
+                                    ghostModeEnabled -> "${myStatuses.size} active • Viewer list hidden (Ghost ON)"
+                                    else -> "${myStatuses.size} active • ${myStatuses.sumOf { it.viewerNames.size }} views"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
+                        if (myStatuses.isNotEmpty()) {
+                            IconButton(
+                                onClick = {
+                                    selectedAnalyticsIdx = 0
+                                    showAnalyticsSheet = true
+                                },
+                                modifier = Modifier.testTag("open_story_analytics_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.BarChart,
+                                    contentDescription = "Story viewer analytics",
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            }
+                        }
                         IconButton(onClick = onCreateStatusClick) {
                             Icon(Icons.Filled.Edit, contentDescription = "Add status", tint = MaterialTheme.colorScheme.primary)
                         }
+                    }
+                }
+            }
+
+            if (peerGroups.isEmpty()) {
+                item(key = "empty_peer_statuses") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(32.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Text(
+                            text = "No recent updates from others",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Live 24-hour statuses shared by registered users will appear here.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
                     }
                 }
             }
@@ -204,8 +283,11 @@ fun StatusTabScreen(
                     )
                 }
                 items(recentGroups.entries.toList(), key = { "recent_${it.key}" }) { (authorId, list) ->
+                    val live = directoryById[authorId]
                     StatusAuthorRow(
                         statuses = list,
+                        liveName = live?.displayName,
+                        liveAvatarBase64 = live?.avatarBase64,
                         unseen = true,
                         onClick = { onOpenAuthorStatuses(authorId) }
                     )
@@ -222,12 +304,97 @@ fun StatusTabScreen(
                     )
                 }
                 items(viewedGroups.entries.toList(), key = { "viewed_${it.key}" }) { (authorId, list) ->
+                    val live = directoryById[authorId]
                     StatusAuthorRow(
                         statuses = list,
+                        liveName = live?.displayName,
+                        liveAvatarBase64 = live?.avatarBase64,
                         unseen = false,
                         onClick = { onOpenAuthorStatuses(authorId) }
                     )
                 }
+            }
+        }
+    }
+
+    if (showAnalyticsSheet && myStatuses.isNotEmpty()) {
+        val safeIdx = selectedAnalyticsIdx.coerceIn(0, myStatuses.lastIndex)
+        val activeStory = myStatuses[safeIdx]
+        val totalViewsAll = myStatuses.sumOf { it.viewerIds.size }
+        val totalReactionsAll = myStatuses.sumOf { it.reactions.size }
+
+        ModalBottomSheet(
+            onDismissRequest = { showAnalyticsSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp)
+            ) {
+                Text(
+                    text = "Story Viewer Analytics",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = if (ghostModeEnabled) "Views hidden while Ghost Mode is enabled"
+                    else "Live stats across your active 24h stories",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Spacer(modifier = Modifier.height(14.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    AnalyticsStatCard(
+                        label = "Active",
+                        value = myStatuses.size.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    AnalyticsStatCard(
+                        label = "Total views",
+                        value = if (ghostModeEnabled) "Hidden" else totalViewsAll.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    AnalyticsStatCard(
+                        label = "Reactions",
+                        value = totalReactionsAll.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+                if (myStatuses.size > 1) {
+                    Spacer(modifier = Modifier.height(12.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        myStatuses.forEachIndexed { idx, story ->
+                            val label = if (story.textStatus) {
+                                "Story ${idx + 1}"
+                            } else {
+                                "Photo ${idx + 1}"
+                            }
+                            FilterChip(
+                                selected = idx == safeIdx,
+                                onClick = { selectedAnalyticsIdx = idx },
+                                label = { Text(label) }
+                            )
+                        }
+                    }
+                }
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                Spacer(modifier = Modifier.height(12.dp))
+                StoryAnalyticsContent(
+                    story = activeStory,
+                    directoryById = directoryById,
+                    potentialAudienceCount = (directory.size - 1).coerceAtLeast(0),
+                    ghostModeEnabled = ghostModeEnabled
+                )
             }
         }
     }
@@ -236,10 +403,14 @@ fun StatusTabScreen(
 @Composable
 private fun StatusAuthorRow(
     statuses: List<StatusStory>,
+    liveName: String?,
+    liveAvatarBase64: String?,
     unseen: Boolean,
     onClick: () -> Unit
 ) {
     val latest = statuses.first()
+    val displayName = liveName?.ifBlank { latest.authorName } ?: latest.authorName
+    val avatar = liveAvatarBase64?.ifBlank { latest.authorAvatarBase64 } ?: latest.authorAvatarBase64
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -248,15 +419,16 @@ private fun StatusAuthorRow(
         verticalAlignment = Alignment.CenterVertically
     ) {
         PulseAvatar(
-            name = latest.authorName,
-            avatarKey = latest.authorAvatarKey,
+            name = displayName,
+            colorSeed = latest.authorId,
+            avatarBase64 = avatar,
             size = 54.dp,
             ringState = if (unseen) StoryRingState.UNSEEN else StoryRingState.VIEWED
         )
         Spacer(modifier = Modifier.width(14.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
-                text = latest.authorName,
+                text = displayName,
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
@@ -295,7 +467,7 @@ fun CreateStatusModal(
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                photoBase64 = ImageUtils.compressUriToBase64(context, uri, maxDimension = 840, quality = 72)
+                photoBase64 = ImageUtils.compressUriToBase64(context, uri, ImagePreset.STATUS_PHOTO)
             }
         }
     }
@@ -318,14 +490,12 @@ fun CreateStatusModal(
             if (!isTextMode && !photoBase64.isNullOrBlank()) {
                 PulseMediaImage(
                     imageBase64 = photoBase64 ?: "",
-                    drawableKey = "",
                     contentDescription = "Selected photo status",
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
                 )
             }
 
-            // Top bar controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -358,7 +528,6 @@ fun CreateStatusModal(
                 }
             }
 
-            // Center Editor
             if (isTextMode) {
                 val chosenFamily = when (fontIdx) {
                     1 -> SpaceGroteskFamily
@@ -415,7 +584,6 @@ fun CreateStatusModal(
                 }
             }
 
-            // Bottom Controls
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -486,19 +654,25 @@ fun CreateStatusModal(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+private val STATUS_QUICK_REACTIONS = listOf("❤️", "🔥", "😂", "😮", "😢", "👍")
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun FullScreenStatusViewer(
     statuses: List<StatusStory>,
     initialAuthorId: String,
     currentUserId: String,
-    myDisplayName: String,
+    ghostModeEnabled: Boolean,
+    directory: List<PublicProfile> = emptyList(),
     onDismiss: () -> Unit,
-    onMarkViewed: (StatusStory, String) -> Unit,
+    onMarkViewed: (StatusStory) -> Unit,
+    onToggleReaction: (StatusStory, String) -> Unit,
+    onDeleteStatus: (String, () -> Unit) -> Unit,
     onReplyToStatus: (StatusStory, String) -> Unit
 ) {
     BackHandler { onDismiss() }
 
+    val haptics = LocalHapticFeedback.current
     val orderedGroups = remember(statuses) {
         statuses.groupBy { it.authorId }.entries.toList()
     }
@@ -512,24 +686,42 @@ fun FullScreenStatusViewer(
     var progress by remember { mutableFloatStateOf(0f) }
     var replyText by remember { mutableStateOf("") }
     var showViewersSheet by remember { mutableStateOf(false) }
+    var burstEmoji by remember { mutableStateOf("") }
+    var burstTrigger by remember { mutableLongStateOf(0L) }
+    val burstProgress = remember { Animatable(0f) }
 
     val currentGroup = orderedGroups.getOrNull(authorGroupIndex)?.value.orEmpty()
     val currentStory = currentGroup.getOrNull(storyIndex)
+
+    LaunchedEffect(burstTrigger) {
+        if (burstTrigger > 0L && burstEmoji.isNotEmpty()) {
+            burstProgress.snapTo(0f)
+            burstProgress.animateTo(
+                targetValue = 1f,
+                animationSpec = tween(durationMillis = 680, easing = FastOutSlowInEasing)
+            )
+            burstEmoji = ""
+        }
+    }
+
+    val directoryById = remember(directory) {
+        directory.associateBy { it.userId }
+    }
 
     if (currentStory == null) {
         LaunchedEffect(Unit) { onDismiss() }
         return
     }
 
-    LaunchedEffect(currentStory.id) {
+    LaunchedEffect(currentStory.id, ghostModeEnabled) {
         progress = 0f
-        if (!currentStory.viewedByMe) {
-            onMarkViewed(currentStory, myDisplayName)
+        if (!ghostModeEnabled && currentStory.authorId != currentUserId && currentUserId !in currentStory.viewerIds) {
+            onMarkViewed(currentStory)
         }
         while (progress < 1f) {
             delay(50)
             if (!isPaused && !showViewersSheet) {
-                progress += 0.01f // 5 seconds total
+                progress += 0.01f
             }
         }
         if (storyIndex < currentGroup.lastIndex) {
@@ -588,7 +780,6 @@ fun FullScreenStatusViewer(
             if (!currentStory.textStatus) {
                 PulseMediaImage(
                     imageBase64 = currentStory.imageBase64,
-                    drawableKey = currentStory.drawableKey,
                     contentDescription = currentStory.caption.ifBlank { "Status photo" },
                     contentScale = ContentScale.Fit,
                     modifier = Modifier.fillMaxSize()
@@ -618,7 +809,6 @@ fun FullScreenStatusViewer(
                 }
             }
 
-            // Segmented progress + Header
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -656,7 +846,8 @@ fun FullScreenStatusViewer(
                 ) {
                     PulseAvatar(
                         name = currentStory.authorName,
-                        avatarKey = currentStory.authorAvatarKey,
+                        colorSeed = currentStory.authorId,
+                        avatarBase64 = currentStory.authorAvatarBase64,
                         size = 38.dp
                     )
                     Spacer(modifier = Modifier.width(10.dp))
@@ -672,13 +863,41 @@ fun FullScreenStatusViewer(
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
+                    if (currentStory.authorId == currentUserId) {
+                        IconButton(
+                            onClick = {
+                                onDeleteStatus(currentStory.id) {
+                                    if (currentGroup.size <= 1) onDismiss()
+                                }
+                            }
+                        ) {
+                            Icon(Icons.Filled.DeleteOutline, contentDescription = "Delete status", tint = Color.White)
+                        }
+                    }
                     IconButton(onClick = onDismiss) {
                         Icon(Icons.Filled.Close, contentDescription = "Close story", tint = Color.White)
                     }
                 }
             }
 
-            // Bottom Caption + Owner Viewers / Quick Reply
+            if (burstEmoji.isNotEmpty()) {
+                val p = burstProgress.value
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 148.dp)
+                        .graphicsLayer {
+                            translationY = -p * 180.dp.toPx()
+                            val scale = if (p < 0.25f) 0.6f + (p / 0.25f) * 0.7f else 1.3f - (p - 0.25f) * 0.25f
+                            scaleX = scale
+                            scaleY = scale
+                            alpha = (1f - (p * p)).coerceIn(0f, 1f)
+                        }
+                ) {
+                    Text(text = burstEmoji, fontSize = 52.sp)
+                }
+            }
+
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomCenter)
@@ -700,7 +919,50 @@ fun FullScreenStatusViewer(
                     )
                 }
 
+                val reactionCounts = remember(currentStory.reactions) {
+                    currentStory.reactions.values.groupingBy { it }.eachCount()
+                        .entries
+                        .sortedByDescending { it.value }
+                }
+
                 if (currentStory.authorId == currentUserId) {
+                    if (reactionCounts.isNotEmpty()) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 10.dp)
+                        ) {
+                            reactionCounts.forEach { (emoji, count) ->
+                                Surface(
+                                    shape = CircleShape,
+                                    color = Color.White.copy(alpha = 0.18f),
+                                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                                    modifier = Modifier.clickable { showViewersSheet = true }
+                                ) {
+                                    Text(
+                                        text = if (count > 1) "$emoji $count" else emoji,
+                                        color = Color.White,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    val reactionCount = currentStory.reactions.size
+                    val viewsPillLabel = when {
+                        ghostModeEnabled && reactionCount > 0 ->
+                            "Views hidden • $reactionCount ${if (reactionCount == 1) "reaction" else "reactions"}"
+                        ghostModeEnabled -> "Views hidden (Ghost Mode)"
+                        reactionCount > 0 ->
+                            "${currentStory.viewerNames.size} views • $reactionCount ${if (reactionCount == 1) "reaction" else "reactions"}"
+                        else -> "${currentStory.viewerNames.size} views"
+                    }
+
                     Surface(
                         shape = CircleShape,
                         color = Color.White.copy(alpha = 0.16f),
@@ -714,15 +976,68 @@ fun FullScreenStatusViewer(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            Icon(Icons.Filled.Visibility, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                            Icon(
+                                imageVector = if (ghostModeEnabled) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
                             Text(
-                                text = "${currentStory.viewerNames.size} views",
+                                text = viewsPillLabel,
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelLarge
                             )
                         }
                     }
                 } else {
+                    val myReaction = currentStory.reactions[currentUserId]
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        STATUS_QUICK_REACTIONS.forEachIndexed { idx, emoji ->
+                            val isSelected = myReaction == emoji
+                            Surface(
+                                shape = CircleShape,
+                                color = if (isSelected) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                                else Color.Black.copy(alpha = 0.35f),
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) Color.White
+                                    else Color.White.copy(alpha = 0.28f)
+                                ),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .semantics {
+                                        contentDescription = if (isSelected) {
+                                            "Remove $emoji reaction"
+                                        } else {
+                                            "React with $emoji"
+                                        }
+                                    }
+                                    .clickable {
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        if (!isSelected) {
+                                            burstEmoji = emoji
+                                            burstTrigger = System.currentTimeMillis()
+                                        }
+                                        onToggleReaction(currentStory, emoji)
+                                    }
+                                    .testTag("status_react_$idx")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = emoji,
+                                        fontSize = if (isSelected) 24.sp else 21.sp
+                                    )
+                                }
+                            }
+                        }
+                    }
+
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         verticalAlignment = Alignment.CenterVertically
@@ -769,44 +1084,350 @@ fun FullScreenStatusViewer(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 20.dp, vertical = 8.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp)
+                    .padding(bottom = 24.dp)
             ) {
                 Text(
-                    text = "Viewed by ${currentStory.viewerNames.size}",
-                    style = MaterialTheme.typography.titleMedium,
+                    text = "Story Insights",
+                    style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-                if (currentStory.viewerNames.isEmpty()) {
+                StoryAnalyticsContent(
+                    story = currentStory,
+                    directoryById = directoryById,
+                    potentialAudienceCount = (directory.size - 1).coerceAtLeast(0),
+                    ghostModeEnabled = ghostModeEnabled
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun StoryAnalyticsContent(
+    story: StatusStory,
+    directoryById: Map<String, PublicProfile>,
+    potentialAudienceCount: Int,
+    ghostModeEnabled: Boolean
+) {
+    val viewerNameById = remember(story.viewerIds, story.viewerNames) {
+        story.viewerIds.mapIndexedNotNull { idx, id ->
+            story.viewerNames.getOrNull(idx)?.let { id to it }
+        }.toMap()
+    }
+    val reactionEntries = remember(story.reactions) {
+        story.reactions.entries.toList()
+    }
+    val groupedReactions = remember(story.reactions) {
+        story.reactions.values.groupingBy { it }.eachCount()
+            .entries
+            .sortedByDescending { it.value }
+    }
+    val totalViews = story.viewerIds.size
+    val totalReactions = reactionEntries.size
+    val engagementPct = if (!ghostModeEnabled && totalViews > 0) {
+        ((totalReactions * 100f) / totalViews).toInt().coerceAtMost(999)
+    } else 0
+    val topEmoji = groupedReactions.firstOrNull()?.key ?: "—"
+
+    val nowMs = System.currentTimeMillis()
+    val expiresAtMs = story.expiresAtMs.takeIf { it > 0L }
+        ?: ((story.createdAt?.toDate()?.time ?: nowMs) + 24L * 60L * 60L * 1000L)
+    val remainingMs = (expiresAtMs - nowMs).coerceAtLeast(0L)
+    val remainingHours = remainingMs / (1000L * 60L * 60L)
+    val remainingMins = (remainingMs / (1000L * 60L)) % 60L
+    val lifeElapsedFraction = (1f - (remainingMs.toFloat() / (24f * 60f * 60f * 1000f))).coerceIn(0f, 1f)
+
+    // KPI summary row
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        AnalyticsStatCard(
+            label = "Views",
+            value = if (ghostModeEnabled) "Hidden" else totalViews.toString(),
+            modifier = Modifier.weight(1f)
+        )
+        AnalyticsStatCard(
+            label = "Engagement",
+            value = if (ghostModeEnabled || totalViews == 0) "—" else "$engagementPct%",
+            modifier = Modifier.weight(1f)
+        )
+        AnalyticsStatCard(
+            label = "Top emoji",
+            value = topEmoji,
+            modifier = Modifier.weight(1f)
+        )
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    // Reach progress card (respects Ghost Mode)
+    if (!ghostModeEnabled && potentialAudienceCount > 0) {
+        val reachFraction = (totalViews.toFloat() / potentialAudienceCount.toFloat()).coerceIn(0f, 1f)
+        Surface(
+            shape = RoundedCornerShape(12.dp),
+            color = MaterialTheme.colorScheme.surfaceContainer,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(modifier = Modifier.padding(12.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
                     Text(
-                        text = "No views yet — check back soon!",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.padding(vertical = 24.dp)
+                        text = "Audience reach",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
                     )
-                } else {
-                    currentStory.viewerNames.forEach { viewer ->
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            PulseAvatar(name = viewer, size = 40.dp)
-                            Spacer(modifier = Modifier.width(12.dp))
+                    Text(
+                        text = "$totalViews of $potentialAudienceCount users",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.height(8.dp))
+                LinearProgressIndicator(
+                    progress = { reachFraction },
+                    color = MaterialTheme.colorScheme.primary,
+                    trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(6.dp)
+                        .clip(CircleShape)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+    }
+
+    // Time remaining bar
+    Surface(
+        shape = RoundedCornerShape(12.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.padding(12.dp)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Schedule,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Text(
+                        text = "24h window",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = if (remainingMs > 0L) "${remainingHours}h ${remainingMins}m left" else "Expired",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            LinearProgressIndicator(
+                progress = { lifeElapsedFraction },
+                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.78f),
+                trackColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(5.dp)
+                    .clip(CircleShape)
+            )
+        }
+    }
+
+    // Reaction breakdown bars
+    if (groupedReactions.isNotEmpty()) {
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = "Reaction breakdown ($totalReactions)",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            groupedReactions.forEach { (emoji, count) ->
+                val share = (count.toFloat() / totalReactions.coerceAtLeast(1).toFloat()).coerceIn(0f, 1f)
+                val pct = (share * 100f).toInt()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Text(text = emoji, fontSize = 18.sp)
+                    LinearProgressIndicator(
+                        progress = { share },
+                        color = MaterialTheme.colorScheme.primary,
+                        trackColor = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(8.dp)
+                            .clip(CircleShape)
+                    )
+                    Text(
+                        text = "$count ($pct%)",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+        }
+        Spacer(modifier = Modifier.height(10.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.3f))
+        reactionEntries.forEach { (reactorId, emoji) ->
+            val profile = directoryById[reactorId]
+            val displayName = profile?.displayName?.takeIf { it.isNotBlank() }
+                ?: viewerNameById[reactorId]?.takeIf { it.isNotBlank() }
+                ?: "Pulse User"
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PulseAvatar(
+                    name = displayName,
+                    colorSeed = reactorId,
+                    avatarBase64 = profile?.avatarBase64.orEmpty(),
+                    size = 38.dp
+                )
+                Spacer(modifier = Modifier.width(12.dp))
+                Text(
+                    text = displayName,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                Text(text = emoji, fontSize = 20.sp)
+            }
+        }
+    }
+
+    Spacer(modifier = Modifier.height(14.dp))
+
+    if (ghostModeEnabled) {
+        Text(
+            text = "Viewer List Hidden",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = "Because Ghost Mode is enabled, your own status viewer list and reach metrics are hidden while you browse other statuses privately. Turn off Ghost Mode to restore mutual view tracking.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier.padding(vertical = 6.dp)
+        )
+    } else {
+        Text(
+            text = "Viewed by ${story.viewerNames.size}",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+        if (story.viewerNames.isEmpty()) {
+            Text(
+                text = "No views yet — check back soon!",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 18.dp)
+            )
+        } else {
+            story.viewerNames.forEachIndexed { idx, viewer ->
+                val viewerId = story.viewerIds.getOrNull(idx)
+                val viewerEmoji = viewerId?.let { story.reactions[it] }
+                val viewedAtMs = viewerId?.let { story.viewerTimestamps[it] }
+                val viewedLabel = viewedAtMs?.let {
+                    formatRelativeTimestamp(com.google.firebase.Timestamp(java.util.Date(it)))
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    PulseAvatar(
+                        name = viewer,
+                        colorSeed = viewerId ?: viewer,
+                        avatarBase64 = viewerId?.let { directoryById[it]?.avatarBase64 }.orEmpty(),
+                        size = 38.dp
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = viewer,
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (!viewedLabel.isNullOrBlank()) {
                             Text(
-                                text = viewer,
-                                style = MaterialTheme.typography.bodyLarge,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                                text = "Viewed $viewedLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                     }
+                    if (!viewerEmoji.isNullOrBlank()) {
+                        Text(text = viewerEmoji, fontSize = 20.sp)
+                    }
                 }
-                Spacer(modifier = Modifier.height(20.dp))
             }
+        }
+    }
+}
+
+@Composable
+private fun AnalyticsStatCard(
+    label: String,
+    value: String,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        border = BorderStroke(0.6.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.3f)),
+        modifier = modifier
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(
+                text = value,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
         }
     }
 }

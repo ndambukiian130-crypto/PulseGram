@@ -4,6 +4,7 @@ import androidx.annotation.Keep
 import com.google.firebase.Timestamp
 import com.google.firebase.firestore.DocumentId
 import com.google.firebase.firestore.IgnoreExtraProperties
+import com.google.firebase.firestore.PropertyName
 import com.google.firebase.firestore.ServerTimestamp
 
 sealed interface UiState<out T> {
@@ -25,55 +26,93 @@ enum class MessageDeliveryStatus(val wireValue: String) {
 
 @Keep
 @IgnoreExtraProperties
-data class UserProfile(
+data class ChatTag(
+    val id: String = "",
+    val label: String = "",
+    val colorIndex: Int = 0
+)
+
+@Keep
+@IgnoreExtraProperties
+data class ChatThemeConfig(
+    val accentIndex: Int = 0,
+    val wallpaperIndex: Int = 0,
+    val useCustomPhoto: Boolean = false
+)
+
+@Keep
+@IgnoreExtraProperties
+data class PrivateUser(
     @DocumentId val id: String = "",
     val userId: String = "",
+    val email: String = "",
     val displayName: String = "",
     val username: String = "",
-    val email: String = "",
     val bio: String = "",
     val about: String = "Available on PulseGram",
     val avatarBase64: String = "",
-    val followersCount: Long = 0L,
-    val followingCount: Long = 0L,
+    val bannerBase64: String = "",
+    val fcmToken: String = "",
+    val ghostMode: Boolean = false,
+    val biometricLock: Boolean = false,
     val darkTheme: Boolean = true,
+    val pinnedChatIds: List<String> = emptyList(),
+    val customTags: List<ChatTag> = emptyList(),
+    val chatTagIds: Map<String, List<String>> = emptyMap(),
+    val chatThemes: Map<String, ChatThemeConfig> = emptyMap(),
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
 
 @Keep
 @IgnoreExtraProperties
-data class Contact(
+data class PublicProfile(
     @DocumentId val id: String = "",
     val userId: String = "",
-    val name: String = "",
+    val displayName: String = "",
     val username: String = "",
+    val emailHash: String = "",
     val bio: String = "",
-    val about: String = "",
-    val avatarKey: String = "emerald",
-    val following: Boolean = false,
+    val about: String = "Available on PulseGram",
+    val avatarBase64: String = "",
+    val bannerBase64: String = "",
+    val ghostMode: Boolean = false,
     val online: Boolean = false,
-    val lastSeenText: String = "Last seen today at 09:40",
+    val lastSeenLabel: String = "",
+    val followersCount: Long = 0L,
+    val followingCount: Long = 0L,
+    val discoverable: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FollowEdge(
+    @DocumentId val id: String = "",
+    val followerUid: String = "",
+    val targetUid: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
 )
 
 @Keep
 @IgnoreExtraProperties
 data class ChatThread(
     @DocumentId val id: String = "",
-    val userId: String = "",
-    val peerId: String = "",
-    val peerName: String = "",
-    val peerHandle: String = "",
-    val peerAvatarKey: String = "emerald",
-    val peerOnline: Boolean = false,
-    val peerLastSeenText: String = "",
-    val peerTyping: Boolean = false,
+    @get:PropertyName("isGroup")
+    @PropertyName("isGroup")
+    val groupChat: Boolean = false,
+    val groupName: String = "",
+    val groupAvatarBase64: String = "",
+    val participantIds: List<String> = emptyList(),
+    val adminIds: List<String> = emptyList(),
+    val participantNames: Map<String, String> = emptyMap(),
+    val participantHandles: Map<String, String> = emptyMap(),
+    val typingUids: List<String> = emptyList(),
+    val unreadBy: Map<String, Long> = emptyMap(),
     val lastMessage: String = "",
+    val lastMessageSenderId: String = "",
     val lastMessageStatus: String = "sent",
-    val lastMessageFromMe: Boolean = false,
-    val unreadCount: Long = 0L,
     @ServerTimestamp val lastMessageAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -83,17 +122,26 @@ data class ChatThread(
 @IgnoreExtraProperties
 data class ChatMessage(
     @DocumentId val id: String = "",
-    val userId: String = "",
     val chatId: String = "",
     val senderId: String = "",
+    val senderName: String = "",
+    val participantIds: List<String> = emptyList(),
     val text: String = "",
     val imageBase64: String = "",
-    val drawableKey: String = "",
+    val audioBase64: String = "",
+    val audioUrl: String = "",
+    val audioDurationSec: Long = 0L,
     val replyToId: String = "",
     val replyPreview: String = "",
     val statusReplyRef: String = "",
     val status: String = "sent",
-    val reaction: String = "",
+    val reactions: Map<String, String> = emptyMap(),
+    val seenBy: Map<String, Long> = emptyMap(),
+    val forwarded: Boolean = false,
+    val messageType: String = "text",
+    val callType: String = "",
+    val callStatus: String = "",
+    val callId: String = "",
     val deleted: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -101,22 +149,94 @@ data class ChatMessage(
 
 @Keep
 @IgnoreExtraProperties
-data class FeedPost(
+data class BlockedUser(
     @DocumentId val id: String = "",
     val userId: String = "",
+    val blockedUid: String = "",
+    val displayName: String = "",
+    val username: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+data class PendingMessage(
+    val localId: String,
+    val chatId: String,
+    val senderId: String,
+    val senderName: String,
+    val text: String,
+    val imageBase64: String = "",
+    val replyToId: String = "",
+    val replyPreview: String = "",
+    val createdAtMs: Long = System.currentTimeMillis(),
+    val failed: Boolean = false,
+    val errorMessage: String = ""
+)
+
+data class CallRelayConfig(
+    val turnUrl: String = "",
+    val turnUsername: String = "",
+    val turnCredential: String = ""
+) {
+    val isConfigured: Boolean
+        get() = turnUrl.trim().startsWith("turn:", ignoreCase = true) ||
+            turnUrl.trim().startsWith("turns:", ignoreCase = true)
+}
+
+@Keep
+@IgnoreExtraProperties
+data class CallSession(
+    @DocumentId val id: String = "",
+    val callerId: String = "",
+    val callerName: String = "",
+    val callerAvatarBase64: String = "",
+    val calleeId: String = "",
+    val calleeName: String = "",
+    val calleeAvatarBase64: String = "",
+    val participantIds: List<String> = emptyList(),
+    val callType: String = "voice",
+    val status: String = "ringing",
+    val offerSdp: String = "",
+    val answerSdp: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class IceCandidateDoc(
+    @DocumentId val id: String = "",
+    val participantIds: List<String> = emptyList(),
+    val senderId: String = "",
+    val sdpMid: String = "",
+    val sdpMLineIndex: Int = 0,
+    val candidate: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
+)
+
+data class InAppNotificationBanner(
+    val id: String,
+    val chatId: String,
+    val title: String,
+    val body: String,
+    val avatarBase64: String = "",
+    val colorSeed: String = ""
+)
+
+@Keep
+@IgnoreExtraProperties
+data class FeedPost(
+    @DocumentId val id: String = "",
     val authorId: String = "",
     val authorName: String = "",
     val authorHandle: String = "",
-    val authorAvatarKey: String = "emerald",
     val authorAvatarBase64: String = "",
     val imageBase64: String = "",
-    val drawableKey: String = "",
     val caption: String = "",
     val location: String = "",
+    val likedByUids: List<String> = emptyList(),
     val likesCount: Long = 0L,
-    val likedByMe: Boolean = false,
-    val savedByMe: Boolean = false,
     val commentsCount: Long = 0L,
+    val discoverable: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
 )
@@ -125,12 +245,12 @@ data class FeedPost(
 @IgnoreExtraProperties
 data class PostComment(
     @DocumentId val id: String = "",
-    val userId: String = "",
     val postId: String = "",
     val authorId: String = "",
     val authorName: String = "",
     val authorHandle: String = "",
     val text: String = "",
+    val discoverable: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
@@ -138,20 +258,21 @@ data class PostComment(
 @IgnoreExtraProperties
 data class StatusStory(
     @DocumentId val id: String = "",
-    val userId: String = "",
     val authorId: String = "",
     val authorName: String = "",
     val authorHandle: String = "",
-    val authorAvatarKey: String = "emerald",
+    val authorAvatarBase64: String = "",
     val textStatus: Boolean = true,
     val textContent: String = "",
     val gradientIndex: Long = 0L,
     val fontStyleIndex: Long = 0L,
     val imageBase64: String = "",
-    val drawableKey: String = "",
     val caption: String = "",
-    val viewedByMe: Boolean = false,
+    val viewerIds: List<String> = emptyList(),
     val viewerNames: List<String> = emptyList(),
+    val viewerTimestamps: Map<String, Long> = emptyMap(),
+    val reactions: Map<String, String> = emptyMap(),
+    val discoverable: Boolean = true,
     val expiresAtMs: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null

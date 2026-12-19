@@ -1,180 +1,263 @@
 {
   "entities": {
-    "UserProfile": {
-      "title": "UserProfile",
-      "description": "Authenticated user profile and preferences stored under /users/{userId}.",
-      "type": "object",
-      "properties": {
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
-        "displayName": { "type": "string", "description": "Full display name." },
-        "username": { "type": "string", "description": "Unique handle without leading @." },
-        "email": { "type": "string", "description": "Private user email." },
-        "bio": { "type": "string", "description": "Instagram-style profile bio." },
-        "about": { "type": "string", "description": "WhatsApp-style short about status." },
-        "avatarBase64": { "type": "string", "description": "Compressed base64 JPEG profile photo." },
-        "followersCount": { "type": "integer", "description": "Follower count." },
-        "followingCount": { "type": "integer", "description": "Following count." },
-        "darkTheme": { "type": "boolean", "description": "Preferred theme flag." },
-        "createdAt": { "type": "string", "format": "date-time", "description": "Server timestamp on creation." },
-        "updatedAt": { "type": "string", "format": "date-time", "description": "Server timestamp on update." }
-      },
-      "required": ["userId", "displayName", "username", "createdAt", "updatedAt"]
-    },
-    "Contact": {
-      "title": "Contact",
-      "description": "Directory user/contact entry with follow and live presence state.",
-      "type": "object",
-      "properties": {
-        "userId": { "type": "string", "description": "Owner Firebase Auth UID." },
-        "name": { "type": "string", "description": "Contact full name." },
-        "username": { "type": "string", "description": "Contact @handle." },
-        "bio": { "type": "string", "description": "Contact bio." },
-        "about": { "type": "string", "description": "Contact WhatsApp about status." },
-        "avatarKey": { "type": "string", "description": "Avatar tint/key identifier." },
-        "following": { "type": "boolean", "description": "Whether current user follows this contact." },
-        "online": { "type": "boolean", "description": "Live online status." },
-        "lastSeenText": { "type": "string", "description": "Formatted last seen label." },
-        "createdAt": { "type": "string", "format": "date-time" },
-        "updatedAt": { "type": "string", "format": "date-time" }
-      },
-      "required": ["userId", "name", "username", "following", "online", "createdAt", "updatedAt"]
-    },
-    "ChatThread": {
-      "title": "ChatThread",
-      "description": "1-on-1 chat conversation metadata.",
+    "PrivateUser": {
+      "title": "PrivateUser",
+      "description": "Owner-only private profile & settings containing email, FCM token, and lock/privacy preferences.",
       "type": "object",
       "properties": {
         "userId": { "type": "string" },
-        "peerId": { "type": "string" },
-        "peerName": { "type": "string" },
-        "peerHandle": { "type": "string" },
-        "peerAvatarKey": { "type": "string" },
-        "peerOnline": { "type": "boolean" },
-        "peerLastSeenText": { "type": "string" },
-        "peerTyping": { "type": "boolean" },
+        "email": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "bio": { "type": "string" },
+        "about": { "type": "string" },
+        "avatarBase64": { "type": "string" },
+        "bannerBase64": { "type": "string" },
+        "fcmToken": { "type": "string" },
+        "ghostMode": { "type": "boolean" },
+        "biometricLock": { "type": "boolean" },
+        "darkTheme": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "username", "ghostMode", "createdAt", "updatedAt"]
+    },
+    "PublicProfile": {
+      "title": "PublicProfile",
+      "description": "Discoverable public user profile without raw PII (email stored only as SHA-256 emailHash).",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "displayName": { "type": "string" },
+        "username": { "type": "string" },
+        "emailHash": { "type": "string" },
+        "bio": { "type": "string" },
+        "about": { "type": "string" },
+        "avatarBase64": { "type": "string" },
+        "bannerBase64": { "type": "string" },
+        "ghostMode": { "type": "boolean" },
+        "online": { "type": "boolean" },
+        "lastSeenLabel": { "type": "string" },
+        "followersCount": { "type": "integer" },
+        "followingCount": { "type": "integer" },
+        "discoverable": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "displayName", "username", "ghostMode", "online", "followersCount", "followingCount", "discoverable", "createdAt", "updatedAt"]
+    },
+    "FollowEdge": {
+      "title": "FollowEdge",
+      "description": "Directed follow relationship.",
+      "type": "object",
+      "properties": {
+        "followerUid": { "type": "string" },
+        "targetUid": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["followerUid", "targetUid", "createdAt"]
+    },
+    "SavedPostRef": {
+      "title": "SavedPostRef",
+      "description": "Owner-only bookmark reference.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "postId": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "postId", "createdAt"]
+    },
+    "ChatThread": {
+      "title": "ChatThread",
+      "description": "Shared 1-on-1 or Group chat thread.",
+      "type": "object",
+      "properties": {
+        "isGroup": { "type": "boolean" },
+        "groupName": { "type": "string" },
+        "groupAvatarBase64": { "type": "string" },
+        "participantIds": { "type": "array" },
+        "adminIds": { "type": "array" },
+        "participantNames": { "type": "object" },
+        "participantHandles": { "type": "object" },
+        "typingUids": { "type": "array" },
+        "unreadBy": { "type": "object" },
         "lastMessage": { "type": "string" },
+        "lastMessageSenderId": { "type": "string" },
         "lastMessageStatus": { "type": "string", "enum": ["sent", "delivered", "seen"] },
-        "lastMessageFromMe": { "type": "boolean" },
-        "unreadCount": { "type": "integer" },
         "lastMessageAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "peerId", "peerName", "peerHandle", "lastMessage", "lastMessageStatus", "lastMessageFromMe", "unreadCount", "createdAt", "updatedAt"]
+      "required": ["isGroup", "participantIds", "adminIds", "lastMessage", "lastMessageStatus", "createdAt", "updatedAt"]
     },
     "ChatMessage": {
       "title": "ChatMessage",
-      "description": "Individual message inside a chat thread.",
+      "description": "Shared text, photo, or voice note message document inside a chat thread.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
         "chatId": { "type": "string" },
         "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "participantIds": { "type": "array" },
         "text": { "type": "string" },
         "imageBase64": { "type": "string" },
-        "drawableKey": { "type": "string" },
+        "audioBase64": { "type": "string" },
+        "audioUrl": { "type": "string" },
+        "audioDurationSec": { "type": "integer" },
         "replyToId": { "type": "string" },
         "replyPreview": { "type": "string" },
         "statusReplyRef": { "type": "string" },
         "status": { "type": "string", "enum": ["sent", "delivered", "seen"] },
-        "reaction": { "type": "string" },
+        "reactions": { "type": "object" },
         "deleted": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "chatId", "senderId", "text", "status", "deleted", "createdAt", "updatedAt"]
+      "required": ["chatId", "senderId", "senderName", "participantIds", "text", "status", "deleted", "createdAt", "updatedAt"]
     },
-    "FeedPost": {
-      "title": "FeedPost",
-      "description": "Instagram-style photo post in the user's feed.",
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC 1-on-1 call signaling session between caller and callee.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
-        "authorId": { "type": "string" },
-        "authorName": { "type": "string" },
-        "authorHandle": { "type": "string" },
-        "authorAvatarKey": { "type": "string" },
-        "authorAvatarBase64": { "type": "string" },
-        "imageBase64": { "type": "string" },
-        "drawableKey": { "type": "string" },
-        "caption": { "type": "string" },
-        "location": { "type": "string" },
-        "likesCount": { "type": "integer" },
-        "likedByMe": { "type": "boolean" },
-        "savedByMe": { "type": "boolean" },
-        "commentsCount": { "type": "integer" },
+        "callerId": { "type": "string" },
+        "callerName": { "type": "string" },
+        "callerAvatarBase64": { "type": "string" },
+        "calleeId": { "type": "string" },
+        "calleeName": { "type": "string" },
+        "calleeAvatarBase64": { "type": "string" },
+        "participantIds": { "type": "array" },
+        "callType": { "type": "string", "enum": ["voice", "video"] },
+        "status": { "type": "string", "enum": ["ringing", "connecting", "connected", "ended", "declined", "missed", "failed"] },
+        "offerSdp": { "type": "string" },
+        "answerSdp": { "type": "string" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "authorId", "authorName", "authorHandle", "caption", "likesCount", "likedByMe", "savedByMe", "commentsCount", "createdAt", "updatedAt"]
+      "required": ["callerId", "callerName", "calleeId", "calleeName", "participantIds", "callType", "status", "offerSdp", "createdAt", "updatedAt"]
+    },
+    "IceCandidateDoc": {
+      "title": "IceCandidateDoc",
+      "description": "WebRTC ICE candidate exchanged via Firestore subcollection.",
+      "type": "object",
+      "properties": {
+        "participantIds": { "type": "array" },
+        "senderId": { "type": "string" },
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "integer" },
+        "candidate": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["participantIds", "senderId", "sdpMid", "sdpMLineIndex", "candidate", "createdAt"]
+    },
+    "FeedPost": {
+      "title": "FeedPost",
+      "description": "Public real-user feed post.",
+      "type": "object",
+      "properties": {
+        "authorId": { "type": "string" },
+        "authorName": { "type": "string" },
+        "authorHandle": { "type": "string" },
+        "authorAvatarBase64": { "type": "string" },
+        "imageBase64": { "type": "string" },
+        "caption": { "type": "string" },
+        "location": { "type": "string" },
+        "likedByUids": { "type": "array" },
+        "likesCount": { "type": "integer" },
+        "commentsCount": { "type": "integer" },
+        "discoverable": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["authorId", "authorName", "authorHandle", "imageBase64", "caption", "likedByUids", "likesCount", "commentsCount", "discoverable", "createdAt", "updatedAt"]
     },
     "PostComment": {
       "title": "PostComment",
-      "description": "Comment on a feed post.",
+      "description": "Comment on a shared post.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
         "postId": { "type": "string" },
         "authorId": { "type": "string" },
         "authorName": { "type": "string" },
         "authorHandle": { "type": "string" },
         "text": { "type": "string" },
+        "discoverable": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "postId", "authorId", "authorName", "authorHandle", "text", "createdAt"]
+      "required": ["postId", "authorId", "authorName", "authorHandle", "text", "discoverable", "createdAt"]
     },
     "StatusStory": {
       "title": "StatusStory",
-      "description": "24-hour WhatsApp/Instagram hybrid status story.",
+      "description": "Shared 24-hour status story.",
       "type": "object",
       "properties": {
-        "userId": { "type": "string" },
         "authorId": { "type": "string" },
         "authorName": { "type": "string" },
         "authorHandle": { "type": "string" },
-        "authorAvatarKey": { "type": "string" },
+        "authorAvatarBase64": { "type": "string" },
         "textStatus": { "type": "boolean" },
         "textContent": { "type": "string" },
         "gradientIndex": { "type": "integer" },
         "fontStyleIndex": { "type": "integer" },
         "imageBase64": { "type": "string" },
-        "drawableKey": { "type": "string" },
         "caption": { "type": "string" },
-        "viewedByMe": { "type": "boolean" },
+        "viewerIds": { "type": "array" },
         "viewerNames": { "type": "array" },
+        "discoverable": { "type": "boolean" },
         "expiresAtMs": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["userId", "authorId", "authorName", "authorHandle", "textStatus", "gradientIndex", "fontStyleIndex", "viewedByMe", "viewerNames", "expiresAtMs", "createdAt", "updatedAt"]
+      "required": ["authorId", "authorName", "authorHandle", "textStatus", "gradientIndex", "fontStyleIndex", "viewerIds", "viewerNames", "discoverable", "expiresAtMs", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
     "/users/{userId}": {
-      "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Private user profile document owned by userId."
+      "schema": { "$ref": "#/entities/PrivateUser" },
+      "description": "Private user record with email, FCM token & settings."
     },
-    "/users/{userId}/contacts/{contactId}": {
-      "schema": { "$ref": "#/entities/Contact" },
-      "description": "User directory & followed contacts."
+    "/users/{userId}/following/{targetId}": {
+      "schema": { "$ref": "#/entities/FollowEdge" },
+      "description": "Users followed by userId."
     },
-    "/users/{userId}/chats/{chatId}": {
+    "/users/{userId}/saved_posts/{postId}": {
+      "schema": { "$ref": "#/entities/SavedPostRef" },
+      "description": "Bookmarked post IDs for userId."
+    },
+    "/public_profiles/{profileId}": {
+      "schema": { "$ref": "#/entities/PublicProfile" },
+      "description": "Discoverable real-user public profiles."
+    },
+    "/public_profiles/{profileId}/followers/{followerId}": {
+      "schema": { "$ref": "#/entities/FollowEdge" },
+      "description": "Followers of profileId."
+    },
+    "/chats/{chatId}": {
       "schema": { "$ref": "#/entities/ChatThread" },
-      "description": "User 1-on-1 chat threads."
+      "description": "Real-time 1-on-1 and Group chats."
     },
-    "/users/{userId}/chats/{chatId}/messages/{messageId}": {
+    "/chats/{chatId}/messages/{messageId}": {
       "schema": { "$ref": "#/entities/ChatMessage" },
       "description": "Messages inside a chat thread."
     },
-    "/users/{userId}/posts/{postId}": {
-      "schema": { "$ref": "#/entities/FeedPost" },
-      "description": "Feed and saved posts."
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "1-on-1 WebRTC voice and video call signaling documents."
     },
-    "/users/{userId}/posts/{postId}/comments/{commentId}": {
+    "/calls/{callId}/candidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidateDoc" },
+      "description": "WebRTC ICE candidates for call signaling."
+    },
+    "/posts/{postId}": {
+      "schema": { "$ref": "#/entities/FeedPost" },
+      "description": "Real-user public feed posts."
+    },
+    "/posts/{postId}/comments/{commentId}": {
       "schema": { "$ref": "#/entities/PostComment" },
       "description": "Comments on a feed post."
     },
-    "/users/{userId}/statuses/{statusId}": {
+    "/statuses/{statusId}": {
       "schema": { "$ref": "#/entities/StatusStory" },
       "description": "24-hour status stories."
     }

@@ -9,15 +9,18 @@ import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
+import com.google.firebase.firestore.Query
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.emitAll
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.tasks.await
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 class PulseGramRepository(
@@ -54,33 +57,74 @@ class PulseGramRepository(
         throw error
     }
 
-    fun observeUserProfile(userId: String): Flow<UserProfile?> = flow {
+    fun observePrivateUser(userId: String): Flow<PrivateUser?> = flow {
         val uid = requireUserId()
-        check(uid == userId) { "Refusing cross-user profile observation" }
+        check(uid == userId) { "Refusing cross-user private profile observation" }
         val path = "users/$uid"
         emitAll(
             db.collection("users").document(uid)
                 .snapshots()
                 .map { snap ->
                     if (snap.exists()) {
-                        snap.toObject(UserProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        snap.toObject(PrivateUser::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
                     } else null
                 }
                 .logFirestoreErrors(uid, OperationType.GET, path)
         )
     }
 
-    fun observeContacts(userId: String): Flow<List<Contact>> = flow {
+    fun observePublicProfiles(userId: String): Flow<List<PublicProfile>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/contacts"
+        val path = "public_profiles"
         emitAll(
-            db.collection("users").document(uid).collection("contacts")
+            db.collection("public_profiles")
+                .whereEqualTo("discoverable", true)
+                .limit(100)
                 .snapshots()
                 .map { snap ->
-                    snap.toObjects(Contact::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.name.lowercase() }
+                    snap.toObjects(PublicProfile::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedBy { it.displayName.lowercase() }
                 }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    fun observeFollowingIds(userId: String): Flow<Set<String>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/following"
+        emitAll(
+            db.collection("users").document(uid).collection("following")
+                .limit(300)
+                .snapshots()
+                .map { snap -> snap.documents.map { it.id }.toSet() }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    fun observeFollowerIds(targetUserId: String): Flow<Set<String>> = flow {
+        val uid = requireUserId()
+        val path = "public_profiles/$targetUserId/followers"
+        emitAll(
+            db.collection("public_profiles").document(targetUserId).collection("followers")
+                .whereEqualTo("targetUid", targetUserId)
+                .limit(300)
+                .snapshots()
+                .map { snap -> snap.documents.map { it.id }.toSet() }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    fun observeSavedPostIds(userId: String): Flow<Set<String>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/saved_posts"
+        emitAll(
+            db.collection("users").document(uid).collection("saved_posts")
+                .limit(300)
+                .snapshots()
+                .map { snap -> snap.documents.map { it.id }.toSet() }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
     }
@@ -88,9 +132,11 @@ class PulseGramRepository(
     fun observeChats(userId: String): Flow<List<ChatThread>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/chats"
+        val path = "chats"
         emitAll(
-            db.collection("users").document(uid).collection("chats")
+            db.collection("chats")
+                .whereArrayContains("participantIds", uid)
+                .limit(60)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(ChatThread::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -100,33 +146,201 @@ class PulseGramRepository(
         )
     }
 
-    fun observeMessages(userId: String, chatId: String): Flow<List<ChatMessage>> = flow {
+    fun observeLatestMessagesPage(
+        userId: String,
+        chatId: String,
+        pageSize: Long = MESSAGE_PAGE_SIZE
+    ): Flow<CursorPage<ChatMessage>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/chats/$chatId/messages"
+        val path = "chats/$chatId/messages"
+        val safeLimit = pageSize.coerceIn(10L, 60L)
         emitAll(
-            db.collection("users").document(uid)
-                .collection("chats").document(chatId)
-                .collection("messages")
+            db.collection("chats").document(chatId).collection("messages")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(safeLimit)
                 .snapshots()
                 .map { snap ->
-                    snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    val items = snap.toObjects(
+                        ChatMessage::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    CursorPage(
+                        items = items,
+                        lastCursor = snap.documents.lastOrNull(),
+                        hasMore = snap.documents.size >= safeLimit.toInt(),
+                        orderedByCreatedAt = true
+                    )
                 }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
     }
 
-    fun observePosts(userId: String): Flow<List<FeedPost>> = flow {
+    suspend fun fetchOlderMessagesPage(
+        userId: String,
+        chatId: String,
+        cursor: DocumentSnapshot,
+        pageSize: Long = MESSAGE_PAGE_SIZE
+    ): Result<CursorPage<ChatMessage>> {
+        val path = "chats/$chatId/messages"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val safeLimit = pageSize.coerceIn(10L, 60L)
+            val snap = db.collection("chats").document(chatId).collection("messages")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .startAfter(cursor)
+                .limit(safeLimit)
+                .get()
+                .await()
+            val items = snap.toObjects(
+                ChatMessage::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+            Result.success(
+                CursorPage(
+                    items = items,
+                    lastCursor = snap.documents.lastOrNull(),
+                    hasMore = snap.documents.size >= safeLimit.toInt(),
+                    orderedByCreatedAt = true
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun fetchRecentMessagesForChat(
+        userId: String,
+        chatId: String,
+        perChatLimit: Long = 25L
+    ): List<ChatMessage> {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/posts"
+        val snap = db.collection("chats").document(chatId).collection("messages")
+            .orderBy("createdAt", Query.Direction.DESCENDING)
+            .limit(perChatLimit.coerceIn(10L, 60L))
+            .get()
+            .await()
+        return snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+    }
+
+    fun observeLatestPostsPage(
+        userId: String,
+        pageSize: Long = POST_PAGE_SIZE
+    ): Flow<CursorPage<FeedPost>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "posts"
+        val safeLimit = pageSize.coerceIn(10L, 50L)
+        val fallbackFlow = db.collection("posts")
+            .whereEqualTo("discoverable", true)
+            .limit(safeLimit)
+            .snapshots()
+            .map { snap ->
+                val items = snap.toObjects(
+                    FeedPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                CursorPage(
+                    items = items,
+                    lastCursor = snap.documents.lastOrNull(),
+                    hasMore = snap.documents.size >= safeLimit.toInt(),
+                    orderedByCreatedAt = false
+                )
+            }
+            .logFirestoreErrors(uid, OperationType.LIST, path)
+
         emitAll(
-            db.collection("users").document(uid).collection("posts")
+            db.collection("posts")
+                .whereEqualTo("discoverable", true)
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(safeLimit)
                 .snapshots()
                 .map { snap ->
-                    snap.toObjects(FeedPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    val items = snap.toObjects(
+                        FeedPost::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    CursorPage(
+                        items = items,
+                        lastCursor = snap.documents.lastOrNull(),
+                        hasMore = snap.documents.size >= safeLimit.toInt(),
+                        orderedByCreatedAt = true
+                    )
+                }
+                .catch { error ->
+                    val firestoreError = generateSequence(error) { it.cause }
+                        .filterIsInstance<FirebaseFirestoreException>()
+                        .firstOrNull()
+                    if (firestoreError?.code == FirebaseFirestoreException.Code.FAILED_PRECONDITION) {
+                        handleFirestoreError(firestoreError, OperationType.LIST, path)
+                        emitAll(fallbackFlow)
+                    } else {
+                        throw error
+                    }
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    suspend fun fetchOlderPostsPage(
+        userId: String,
+        cursor: DocumentSnapshot,
+        orderedByCreatedAt: Boolean = true,
+        pageSize: Long = POST_PAGE_SIZE
+    ): Result<CursorPage<FeedPost>> {
+        val path = "posts"
+        return try {
+            val uid = requireUserId()
+            check(uid == userId)
+            val safeLimit = pageSize.coerceIn(10L, 50L)
+            val baseQuery = db.collection("posts").whereEqualTo("discoverable", true)
+            val orderedQuery = if (orderedByCreatedAt) {
+                baseQuery.orderBy("createdAt", Query.Direction.DESCENDING)
+            } else {
+                baseQuery
+            }
+            val snap = orderedQuery
+                .startAfter(cursor)
+                .limit(safeLimit)
+                .get()
+                .await()
+            val items = snap.toObjects(
+                FeedPost::class.java,
+                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+            ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+            Result.success(
+                CursorPage(
+                    items = items,
+                    lastCursor = snap.documents.lastOrNull(),
+                    hasMore = snap.documents.size >= safeLimit.toInt(),
+                    orderedByCreatedAt = orderedByCreatedAt
+                )
+            )
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.LIST, path)
+            Result.failure(e)
+        }
+    }
+
+    fun observeBlockedUsers(userId: String): Flow<List<BlockedUser>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/blocked"
+        emitAll(
+            db.collection("users").document(uid).collection("blocked")
+                .limit(200)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(BlockedUser::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
                 }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
@@ -135,11 +349,11 @@ class PulseGramRepository(
     fun observeComments(userId: String, postId: String): Flow<List<PostComment>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/posts/$postId/comments"
+        val path = "posts/$postId/comments"
         emitAll(
-            db.collection("users").document(uid)
-                .collection("posts").document(postId)
-                .collection("comments")
+            db.collection("posts").document(postId).collection("comments")
+                .whereEqualTo("discoverable", true)
+                .limit(100)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(PostComment::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -152,9 +366,11 @@ class PulseGramRepository(
     fun observeStatuses(userId: String): Flow<List<StatusStory>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val path = "users/$uid/statuses"
+        val path = "statuses"
         emitAll(
-            db.collection("users").document(uid).collection("statuses")
+            db.collection("statuses")
+                .whereEqualTo("discoverable", true)
+                .limit(100)
                 .snapshots()
                 .map { snap ->
                     val now = System.currentTimeMillis()
@@ -166,47 +382,111 @@ class PulseGramRepository(
         )
     }
 
-    suspend fun ensureInitialUserWorkspace(): Result<Unit> {
+    suspend fun ensureUserWorkspace(): Result<Unit> {
         var currentPath = "users"
         return try {
             val user = auth.currentUser ?: error("User must be signed in")
             val uid = user.uid
             val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+
             currentPath = userRef.path
             val userSnap = userRef.get().await()
+            currentPath = publicRef.path
+            val publicSnap = publicRef.get().await()
 
-            val rawName = user.displayName?.takeIf { it.isNotBlank() } ?: "Pulse Creator"
+            val rawName = user.displayName?.takeIf { it.isNotBlank() } ?: "Pulse User"
             val email = user.email?.takeIf { it.isNotBlank() } ?: ""
-            val cleanHandle = rawName.lowercase()
+            val emailHash = ImageUtils.sha256Hex(email)
+            val cleanHandle = (
+                email.substringBefore("@").takeIf { it.isNotBlank() } ?: rawName
+                ).lowercase()
                 .replace(Regex("[^a-z0-9_]+"), "_")
                 .trim('_')
                 .ifBlank { "pulse_${uid.take(6).lowercase()}" }
                 .take(28)
+                .let { if (it.length < 2) "${it}_u" else it }
+
+            var resolvedName = rawName.take(80)
+            var resolvedHandle = cleanHandle
+            var resolvedBio = ""
+            var resolvedAbout = "Available on PulseGram"
+            var resolvedAvatar = ""
+            var resolvedGhostMode = false
 
             if (!userSnap.exists()) {
-                val profilePayload = mapOf(
+                val privatePayload = mapOf(
                     "userId" to uid,
-                    "displayName" to rawName.take(80),
-                    "username" to cleanHandle,
                     "email" to email.take(160),
-                    "bio" to "Visual storyteller • Building & sharing moments in real time",
-                    "about" to "Available • Open to collaborate",
-                    "followersCount" to 384L,
-                    "followingCount" to 4L,
+                    "displayName" to resolvedName,
+                    "username" to resolvedHandle,
+                    "bio" to resolvedBio,
+                    "about" to resolvedAbout,
+                    "avatarBase64" to "",
+                    "bannerBase64" to "",
+                    "fcmToken" to "",
+                    "ghostMode" to false,
+                    "biometricLock" to false,
                     "darkTheme" to true,
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-                userRef.set(profilePayload).await()
+                currentPath = userRef.path
+                userRef.set(privatePayload).await()
+            } else {
+                resolvedName = userSnap.getString("displayName")?.takeIf { it.isNotBlank() }?.take(80) ?: resolvedName
+                resolvedHandle = userSnap.getString("username")?.takeIf { it.length >= 2 }?.take(40) ?: resolvedHandle
+                resolvedBio = userSnap.getString("bio")?.take(300) ?: ""
+                resolvedAbout = userSnap.getString("about")?.take(140) ?: "Available on PulseGram"
+                resolvedAvatar = userSnap.getString("avatarBase64") ?: ""
+                resolvedGhostMode = userSnap.getBoolean("ghostMode") ?: false
+
+                // Ensure ghostMode exists on migrated private doc
+                if (userSnap.getBoolean("ghostMode") == null) {
+                    currentPath = userRef.path
+                    userRef.update(
+                        mapOf(
+                            "ghostMode" to false,
+                            "biometricLock" to (userSnap.getBoolean("biometricLock") ?: false),
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    ).await()
+                }
             }
 
-            // Seed starter social universe if contacts subcollection is empty
-            val contactsCol = userRef.collection("contacts")
-            currentPath = contactsCol.path
-            val existingContacts = contactsCol.limit(1).get().await()
-            if (existingContacts.isEmpty) {
-                seedSampleWorkspace(uid, rawName, cleanHandle)
+            if (!publicSnap.exists()) {
+                val publicPayload = mapOf(
+                    "userId" to uid,
+                    "displayName" to resolvedName,
+                    "username" to resolvedHandle,
+                    "emailHash" to emailHash,
+                    "bio" to resolvedBio,
+                    "about" to resolvedAbout,
+                    "avatarBase64" to resolvedAvatar,
+                    "bannerBase64" to (userSnap.getString("bannerBase64") ?: ""),
+                    "ghostMode" to resolvedGhostMode,
+                    "online" to !resolvedGhostMode,
+                    "lastSeenLabel" to if (resolvedGhostMode) "" else "Online",
+                    "followersCount" to 0L,
+                    "followingCount" to 0L,
+                    "discoverable" to true,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                currentPath = publicRef.path
+                publicRef.set(publicPayload).await()
+            } else {
+                val updates = mutableMapOf<String, Any>(
+                    "emailHash" to emailHash,
+                    "discoverable" to true,
+                    "online" to !resolvedGhostMode,
+                    "lastSeenLabel" to if (resolvedGhostMode) "" else "Online",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                currentPath = publicRef.path
+                publicRef.update(updates).await()
             }
+
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -216,486 +496,86 @@ class PulseGramRepository(
         }
     }
 
-    private suspend fun seedSampleWorkspace(uid: String, myName: String, myHandle: String) {
-        val batch = db.batch()
-        val userRef = db.collection("users").document(uid)
-        val nowMs = System.currentTimeMillis()
-        val expires24h = nowMs + 24L * 60L * 60L * 1000L
+    suspend fun setOnlinePresence(online: Boolean, ghostMode: Boolean): Result<Unit> {
+        var docPath = "public_profiles/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val publicRef = db.collection("public_profiles").document(uid)
+            docPath = publicRef.path
+            val snap = publicRef.get().await()
+            if (!snap.exists()) return Result.success(Unit)
 
-        val sampleContacts = listOf(
-            mapOf(
-                "id" to "maya_lin",
-                "name" to "Maya Lin",
-                "username" to "maya_captures",
-                "bio" to "Street & neon photographer in Tokyo • 35mm & digital",
-                "about" to "Chasing neon reflections",
-                "avatarKey" to "emerald",
-                "following" to true,
-                "online" to true,
-                "lastSeenText" to "Online"
-            ),
-            mapOf(
-                "id" to "liam_vance",
-                "name" to "Liam Vance",
-                "username" to "liam_builds",
-                "bio" to "Product designer, pour-over ritualist, mechanical keyboards",
-                "about" to "Heads down in Figma",
-                "avatarKey" to "amber",
-                "following" to true,
-                "online" to true,
-                "lastSeenText" to "Online"
-            ),
-            mapOf(
-                "id" to "elena_roams",
-                "name" to "Elena Brooks",
-                "username" to "elena_roams",
-                "bio" to "Alpine trails & dawn skies across Switzerland",
-                "about" to "On the ridge trail",
-                "avatarKey" to "coral",
-                "following" to true,
-                "online" to false,
-                "lastSeenText" to "Last seen today at 08:45"
-            ),
-            mapOf(
-                "id" to "noah_kim",
-                "name" to "Noah Kim",
-                "username" to "noah_sounds",
-                "bio" to "Vinyl collector, tube amps, late night synth sessions",
-                "about" to "Spinning records",
-                "avatarKey" to "violet",
-                "following" to true,
-                "online" to false,
-                "lastSeenText" to "Last seen today at 07:12"
-            ),
-            mapOf(
-                "id" to "sofia_patel",
-                "name" to "Sofia Patel",
-                "username" to "sofia_studio",
-                "bio" to "Creative director & architectural minimalist",
-                "about" to "In a shoot until 4pm",
-                "avatarKey" to "teal",
-                "following" to false,
-                "online" to true,
-                "lastSeenText" to "Online"
-            )
-        )
-
-        for (c in sampleContacts) {
-            val cid = c["id"] as String
-            val payload = mapOf(
-                "userId" to uid,
-                "name" to c["name"],
-                "username" to c["username"],
-                "bio" to c["bio"],
-                "about" to c["about"],
-                "avatarKey" to c["avatarKey"],
-                "following" to c["following"],
-                "online" to c["online"],
-                "lastSeenText" to c["lastSeenText"],
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-            batch.set(userRef.collection("contacts").document(cid), payload)
+            val label = when {
+                ghostMode -> ""
+                online -> "Online"
+                else -> "Last seen today at ${SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())}"
+            }
+            publicRef.update(
+                mapOf(
+                    "online" to (online && !ghostMode),
+                    "lastSeenLabel" to label,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (auth.currentUser != null) {
+                handleFirestoreError(e, OperationType.UPDATE, docPath)
+            }
+            Result.failure(e)
         }
-
-        // Seed 3 active chat threads
-        val chatMayaRef = userRef.collection("chats").document("chat_maya_lin")
-        batch.set(
-            chatMayaRef,
-            mapOf(
-                "userId" to uid,
-                "peerId" to "maya_lin",
-                "peerName" to "Maya Lin",
-                "peerHandle" to "maya_captures",
-                "peerAvatarKey" to "emerald",
-                "peerOnline" to true,
-                "peerLastSeenText" to "Online",
-                "peerTyping" to false,
-                "lastMessage" to "Just uploaded the rainy Shibuya gallery! Let me know what you think",
-                "lastMessageStatus" to "delivered",
-                "lastMessageFromMe" to false,
-                "unreadCount" to 2L,
-                "lastMessageAt" to FieldValue.serverTimestamp(),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatMayaRef.collection("messages").document("msg_maya_1"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_maya_lin",
-                "senderId" to uid,
-                "text" to "Hey Maya! Are you shooting downtown tonight?",
-                "status" to "seen",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatMayaRef.collection("messages").document("msg_maya_2"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_maya_lin",
-                "senderId" to "maya_lin",
-                "text" to "Yes! The neon reflections after the rain were unreal.",
-                "drawableKey" to "tokyo_neon",
-                "reaction" to "❤️",
-                "status" to "delivered",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatMayaRef.collection("messages").document("msg_maya_3"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_maya_lin",
-                "senderId" to "maya_lin",
-                "text" to "Just uploaded the rainy Shibuya gallery! Let me know what you think",
-                "replyToId" to "msg_maya_1",
-                "replyPreview" to "Hey Maya! Are you shooting downtown tonight?",
-                "status" to "delivered",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        val chatLiamRef = userRef.collection("chats").document("chat_liam_vance")
-        batch.set(
-            chatLiamRef,
-            mapOf(
-                "userId" to uid,
-                "peerId" to "liam_vance",
-                "peerName" to "Liam Vance",
-                "peerHandle" to "liam_builds",
-                "peerAvatarKey" to "amber",
-                "peerOnline" to true,
-                "peerLastSeenText" to "Online",
-                "peerTyping" to false,
-                "lastMessage" to "Morning brew & dark mode sprint ready whenever you are!",
-                "lastMessageStatus" to "seen",
-                "lastMessageFromMe" to true,
-                "unreadCount" to 0L,
-                "lastMessageAt" to FieldValue.serverTimestamp(),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatLiamRef.collection("messages").document("msg_liam_1"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_liam_vance",
-                "senderId" to "liam_vance",
-                "text" to "Did you see the new PulseGram status gradients?",
-                "status" to "seen",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatLiamRef.collection("messages").document("msg_liam_2"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_liam_vance",
-                "senderId" to uid,
-                "text" to "Morning brew & dark mode sprint ready whenever you are!",
-                "status" to "seen",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        val chatElenaRef = userRef.collection("chats").document("chat_elena_roams")
-        batch.set(
-            chatElenaRef,
-            mapOf(
-                "userId" to uid,
-                "peerId" to "elena_roams",
-                "peerName" to "Elena Brooks",
-                "peerHandle" to "elena_roams",
-                "peerAvatarKey" to "coral",
-                "peerOnline" to false,
-                "peerLastSeenText" to "Last seen today at 08:45",
-                "peerTyping" to false,
-                "lastMessage" to "Sunrise from 2,400m — zero filter needed.",
-                "lastMessageStatus" to "delivered",
-                "lastMessageFromMe" to false,
-                "unreadCount" to 1L,
-                "lastMessageAt" to FieldValue.serverTimestamp(),
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            chatElenaRef.collection("messages").document("msg_elena_1"),
-            mapOf(
-                "userId" to uid,
-                "chatId" to "chat_elena_roams",
-                "senderId" to "elena_roams",
-                "text" to "Sunrise from 2,400m — zero filter needed.",
-                "drawableKey" to "alpine_dawn",
-                "status" to "delivered",
-                "deleted" to false,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        // Seed 4 Instagram Feed Posts
-        val post1Ref = userRef.collection("posts").document("post_tokyo_neon")
-        batch.set(
-            post1Ref,
-            mapOf(
-                "userId" to uid,
-                "authorId" to "maya_lin",
-                "authorName" to "Maya Lin",
-                "authorHandle" to "maya_captures",
-                "authorAvatarKey" to "emerald",
-                "drawableKey" to "tokyo_neon",
-                "caption" to "Midnight rain turns every backstreet in Shibuya into liquid emerald and amber.",
-                "location" to "Shibuya, Tokyo",
-                "likesCount" to 148L,
-                "likedByMe" to false,
-                "savedByMe" to true,
-                "commentsCount" to 2L,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            post1Ref.collection("comments").document("c_tokyo_1"),
-            mapOf(
-                "userId" to uid,
-                "postId" to "post_tokyo_neon",
-                "authorId" to "liam_vance",
-                "authorName" to "Liam Vance",
-                "authorHandle" to "liam_builds",
-                "text" to "Those wet pavement reflections are razor sharp!",
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            post1Ref.collection("comments").document("c_tokyo_2"),
-            mapOf(
-                "userId" to uid,
-                "postId" to "post_tokyo_neon",
-                "authorId" to "elena_roams",
-                "authorName" to "Elena Brooks",
-                "authorHandle" to "elena_roams",
-                "text" to "Need to visit Tokyo next autumn!",
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        val post2Ref = userRef.collection("posts").document("post_coffee_studio")
-        batch.set(
-            post2Ref,
-            mapOf(
-                "userId" to uid,
-                "authorId" to "liam_vance",
-                "authorName" to "Liam Vance",
-                "authorHandle" to "liam_builds",
-                "authorAvatarKey" to "amber",
-                "drawableKey" to "coffee_studio",
-                "caption" to "Slow V60 pour-over before diving into prototype builds. Best hour of the day.",
-                "location" to "Studio Loft, Portland",
-                "likesCount" to 92L,
-                "likedByMe" to true,
-                "savedByMe" to false,
-                "commentsCount" to 1L,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            post2Ref.collection("comments").document("c_coffee_1"),
-            mapOf(
-                "userId" to uid,
-                "postId" to "post_coffee_studio",
-                "authorId" to "maya_lin",
-                "authorName" to "Maya Lin",
-                "authorHandle" to "maya_captures",
-                "text" to "That copper kettle and coiled cable combo is elite.",
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        val post3Ref = userRef.collection("posts").document("post_alpine_dawn")
-        batch.set(
-            post3Ref,
-            mapOf(
-                "userId" to uid,
-                "authorId" to "elena_roams",
-                "authorName" to "Elena Brooks",
-                "authorHandle" to "elena_roams",
-                "authorAvatarKey" to "coral",
-                "drawableKey" to "alpine_dawn",
-                "caption" to "First light hitting the glacial basin after a 4am headlamp hike.",
-                "location" to "Valais Alps, Switzerland",
-                "likesCount" to 219L,
-                "likedByMe" to false,
-                "savedByMe" to false,
-                "commentsCount" to 1L,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-        batch.set(
-            post3Ref.collection("comments").document("c_alpine_1"),
-            mapOf(
-                "userId" to uid,
-                "postId" to "post_alpine_dawn",
-                "authorId" to "noah_kim",
-                "authorName" to "Noah Kim",
-                "authorHandle" to "noah_sounds",
-                "text" to "Looks like a mirror. Worth the early alarm!",
-                "createdAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        val post4Ref = userRef.collection("posts").document("post_vinyl_lounge")
-        batch.set(
-            post4Ref,
-            mapOf(
-                "userId" to uid,
-                "authorId" to "noah_kim",
-                "authorName" to "Noah Kim",
-                "authorHandle" to "noah_sounds",
-                "authorAvatarKey" to "violet",
-                "drawableKey" to "vinyl_lounge",
-                "caption" to "Warm vacuum tubes + ambient jazz on wax to close out the week.",
-                "location" to "Listening Room, Brooklyn",
-                "likesCount" to 164L,
-                "likedByMe" to false,
-                "savedByMe" to true,
-                "commentsCount" to 0L,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        // Seed 4 24h Statuses (WhatsApp + IG Hybrid)
-        batch.set(
-            userRef.collection("statuses").document("st_maya_1"),
-            mapOf(
-                "userId" to uid,
-                "authorId" to "maya_lin",
-                "authorName" to "Maya Lin",
-                "authorHandle" to "maya_captures",
-                "authorAvatarKey" to "emerald",
-                "textStatus" to false,
-                "gradientIndex" to 0L,
-                "fontStyleIndex" to 0L,
-                "drawableKey" to "tokyo_neon",
-                "caption" to "Rain check in Shibuya tonight",
-                "viewedByMe" to false,
-                "viewerNames" to listOf("Liam Vance", "Sofia Patel"),
-                "expiresAtMs" to expires24h,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        batch.set(
-            userRef.collection("statuses").document("st_liam_1"),
-            mapOf(
-                "userId" to uid,
-                "authorId" to "liam_vance",
-                "authorName" to "Liam Vance",
-                "authorHandle" to "liam_builds",
-                "authorAvatarKey" to "amber",
-                "textStatus" to true,
-                "textContent" to "Shipping real-time Presence, Stories & Feed in one unified app today",
-                "gradientIndex" to 1L,
-                "fontStyleIndex" to 1L,
-                "viewedByMe" to false,
-                "viewerNames" to listOf("Maya Lin"),
-                "expiresAtMs" to expires24h,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        batch.set(
-            userRef.collection("statuses").document("st_elena_1"),
-            mapOf(
-                "userId" to uid,
-                "authorId" to "elena_roams",
-                "authorName" to "Elena Brooks",
-                "authorHandle" to "elena_roams",
-                "authorAvatarKey" to "coral",
-                "textStatus" to false,
-                "gradientIndex" to 2L,
-                "fontStyleIndex" to 0L,
-                "drawableKey" to "alpine_dawn",
-                "caption" to "2,400m elevation coffee break",
-                "viewedByMe" to false,
-                "viewerNames" to listOf("Noah Kim", "Maya Lin"),
-                "expiresAtMs" to expires24h,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        batch.set(
-            userRef.collection("statuses").document("st_me_1"),
-            mapOf(
-                "userId" to uid,
-                "authorId" to uid,
-                "authorName" to myName.take(80),
-                "authorHandle" to myHandle,
-                "authorAvatarKey" to "teal",
-                "textStatus" to true,
-                "textContent" to "Just joined PulseGram — drop a message or check the feed!",
-                "gradientIndex" to 4L,
-                "fontStyleIndex" to 0L,
-                "viewedByMe" to true,
-                "viewerNames" to listOf("Maya Lin", "Liam Vance", "Elena Brooks"),
-                "expiresAtMs" to expires24h,
-                "createdAt" to FieldValue.serverTimestamp(),
-                "updatedAt" to FieldValue.serverTimestamp()
-            )
-        )
-
-        batch.commit().await()
     }
 
-    suspend fun updateProfile(
-        displayName: String,
-        username: String,
-        bio: String,
-        about: String,
-        avatarBase64: String?
-    ): Result<Unit> {
+    suspend fun setGhostMode(enabled: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
             val uid = requireUserId()
-            val cleanName = displayName.trim().take(80)
-            val cleanHandle = username.trim().removePrefix("@").lowercase()
-                .replace(Regex("[^a-z0-9_.]"), "_")
-                .take(40)
-            require(cleanName.isNotEmpty()) { "Display name cannot be empty" }
-            require(cleanHandle.length >= 2) { "Username must be at least 2 characters" }
-            val ref = db.collection("users").document(uid)
-            docPath = ref.path
-            val payload = mutableMapOf<String, Any>(
-                "displayName" to cleanName,
-                "username" to cleanHandle,
-                "bio" to bio.trim().take(300),
-                "about" to about.trim().take(140),
-                "updatedAt" to FieldValue.serverTimestamp()
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+            val batch = db.batch()
+            docPath = userRef.path
+            batch.update(
+                userRef,
+                mapOf(
+                    "ghostMode" to enabled,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
             )
-            if (avatarBase64 != null) {
-                payload["avatarBase64"] = avatarBase64
+            batch.update(
+                publicRef,
+                mapOf(
+                    "ghostMode" to enabled,
+                    "online" to !enabled,
+                    "lastSeenLabel" to if (enabled) "" else "Online",
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            )
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setBiometricLockPreference(enabled: Boolean): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val userRef = db.collection("users").document(uid)
+            docPath = userRef.path
+            if (userRef.get().await().exists()) {
+                userRef.update(
+                    mapOf(
+                        "biometricLock" to enabled,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
             }
-            ref.update(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -708,12 +588,65 @@ class PulseGramRepository(
     suspend fun setDarkThemePreference(enabled: Boolean): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val ref = db.collection("users").document(uid)
+            docPath = ref.path
+            if (ref.get().await().exists()) {
+                ref.update(
+                    mapOf(
+                        "darkTheme" to enabled,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun saveFcmToken(token: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val cleanToken = token.trim().take(512)
+            if (cleanToken.isEmpty()) return Result.success(Unit)
+            val ref = db.collection("users").document(uid)
+            docPath = ref.path
+            if (ref.get().await().exists()) {
+                ref.update(
+                    mapOf(
+                        "fcmToken" to cleanToken,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updatePinnedChats(pinnedChatIds: List<String>): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
             val uid = requireUserId()
+            val sanitized = pinnedChatIds
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .take(MAX_PINNED_CHATS)
             val ref = db.collection("users").document(uid)
             docPath = ref.path
             ref.update(
                 mapOf(
-                    "darkTheme" to enabled,
+                    "pinnedChatIds" to sanitized,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -726,33 +659,42 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun toggleFollow(contact: Contact, currentFollowingCount: Long): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/contacts/${contact.id}"
+    suspend fun updateChatTags(
+        customTags: List<ChatTag>,
+        chatTagIds: Map<String, List<String>>
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
             val uid = requireUserId()
-            val newFollowing = !contact.following
-            val delta = if (newFollowing) 1L else -1L
-            val nextCount = (currentFollowingCount + delta).coerceAtLeast(0L)
-            val userRef = db.collection("users").document(uid)
-            val contactRef = userRef.collection("contacts").document(contact.id)
-            docPath = contactRef.path
+            val cleanTags = customTags
+                .mapNotNull { tag ->
+                    val label = tag.label.trim().take(20)
+                    val id = tag.id.trim().take(48)
+                    if (label.isEmpty() || id.isEmpty()) null
+                    else mapOf(
+                        "id" to id,
+                        "label" to label,
+                        "colorIndex" to tag.colorIndex.coerceIn(0, 5)
+                    )
+                }
+                .distinctBy { it["id"] }
+                .take(MAX_CUSTOM_TAGS)
+            val validIds = cleanTags.map { it["id"] as String }.toSet()
+            val cleanAssignments = chatTagIds
+                .mapValues { (_, list) ->
+                    list.filter { it in validIds }.distinct().take(6)
+                }
+                .filterValues { it.isNotEmpty() }
 
-            val batch = db.batch()
-            batch.update(
-                contactRef,
+            val ref = db.collection("users").document(uid)
+            docPath = ref.path
+            ref.update(
                 mapOf(
-                    "following" to newFollowing,
+                    "customTags" to cleanTags,
+                    "chatTagIds" to cleanAssignments,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            )
-            batch.update(
-                userRef,
-                mapOf(
-                    "followingCount" to nextCount,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
+            ).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -762,33 +704,373 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun openOrCreateChatWithContact(contact: Contact): Result<String> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/chats"
+    suspend fun updateChatTheme(
+        chatThemes: Map<String, ChatThemeConfig>
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
             val uid = requireUserId()
-            val chatId = "chat_${contact.id.replace(Regex("[^a-zA-Z0-9_-]"), "_")}"
-            val chatRef = db.collection("users").document(uid).collection("chats").document(chatId)
+            val cleanMap = chatThemes
+                .entries
+                .filter { (chatId, _) -> chatId.isNotBlank() }
+                .take(100)
+                .associate { (chatId, cfg) ->
+                    chatId to mapOf(
+                        "accentIndex" to cfg.accentIndex.coerceIn(0, 5),
+                        "wallpaperIndex" to cfg.wallpaperIndex.coerceIn(0, 7),
+                        "useCustomPhoto" to cfg.useCustomPhoto
+                    )
+                }
+            val ref = db.collection("users").document(uid)
+            docPath = ref.path
+            ref.update(
+                mapOf(
+                    "chatThemes" to cleanMap,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun isUsernameAvailable(rawHandle: String): Result<Boolean> {
+        var docPath = "usernames"
+        return try {
+            val uid = requireUserId()
+            val normalized = ImageUtils.normalizeHandle(rawHandle)
+            if (normalized.length < 2) return Result.success(false)
+            val ref = db.collection("usernames").document(normalized)
+            docPath = ref.path
+            val snap = ref.get().await()
+            val owner = snap.getString("userId")
+            Result.success(!snap.exists() || owner == uid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateProfile(
+        displayName: String,
+        username: String,
+        bio: String,
+        about: String,
+        avatarBase64: String?,
+        bannerBase64: String? = null
+    ): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val cleanName = displayName.trim().take(80)
+            val cleanHandle = ImageUtils.normalizeHandle(username)
+            require(cleanName.isNotEmpty()) { "Display name cannot be empty" }
+            require(cleanHandle.length >= 2) { "Username must be at least 2 letters, numbers, or underscores" }
+
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+            val newHandleRef = db.collection("usernames").document(cleanHandle)
+            docPath = userRef.path
+
+            db.runTransaction { tx ->
+                val userSnap = tx.get(userRef)
+                val oldHandleRaw = userSnap.getString("username").orEmpty()
+                val oldHandle = ImageUtils.normalizeHandle(oldHandleRaw)
+                val handleSnap = tx.get(newHandleRef)
+                if (handleSnap.exists() && handleSnap.getString("userId") != uid) {
+                    throw IllegalStateException("@$cleanHandle is already taken. Try another handle.")
+                }
+                val oldHandleRef = if (oldHandle.length >= 2 && oldHandle != cleanHandle) {
+                    db.collection("usernames").document(oldHandle)
+                } else null
+                val oldSnap = oldHandleRef?.let { tx.get(it) }
+
+                val effectiveAvatar = avatarBase64 ?: userSnap.getString("avatarBase64").orEmpty()
+                val effectiveBanner = bannerBase64 ?: userSnap.getString("bannerBase64").orEmpty()
+                MediaBudget.assertWithinDocumentSafetyLimit(
+                    label = "Profile images",
+                    mediaFields = listOf(effectiveAvatar, effectiveBanner),
+                    textFields = listOf(cleanName, cleanHandle, bio, about)
+                )
+
+                val privatePayload = mutableMapOf<String, Any>(
+                    "displayName" to cleanName,
+                    "username" to cleanHandle,
+                    "bio" to bio.trim().take(300),
+                    "about" to about.trim().take(140),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                val publicPayload = mutableMapOf<String, Any>(
+                    "displayName" to cleanName,
+                    "username" to cleanHandle,
+                    "bio" to bio.trim().take(300),
+                    "about" to about.trim().take(140),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (avatarBase64 != null) {
+                    privatePayload["avatarBase64"] = avatarBase64
+                    publicPayload["avatarBase64"] = avatarBase64
+                }
+                if (bannerBase64 != null) {
+                    privatePayload["bannerBase64"] = bannerBase64
+                    publicPayload["bannerBase64"] = bannerBase64
+                }
+
+                tx.update(userRef, privatePayload)
+                tx.update(publicRef, publicPayload)
+                tx.set(
+                    newHandleRef,
+                    mapOf(
+                        "userId" to uid,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                if (oldHandleRef != null && oldSnap?.exists() == true && oldSnap.getString("userId") == uid) {
+                    tx.delete(oldHandleRef)
+                }
+            }.await()
+
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun blockUser(target: PublicProfile): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/blocked"
+        return try {
+            val uid = requireUserId()
+            require(target.userId.isNotBlank() && target.userId != uid) { "Cannot block this account" }
+            val ref = db.collection("users").document(uid)
+                .collection("blocked").document(target.userId)
+            docPath = ref.path
+            ref.set(
+                mapOf(
+                    "userId" to uid,
+                    "blockedUid" to target.userId,
+                    "displayName" to target.displayName.take(80),
+                    "username" to target.username.take(40),
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun unblockUser(blockedUid: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/blocked/$blockedUid"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("users").document(uid)
+                .collection("blocked").document(blockedUid)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun submitReport(
+        targetType: String,
+        targetId: String,
+        reason: String
+    ): Result<Unit> {
+        val docPath = "reports"
+        return try {
+            val uid = requireUserId()
+            val cleanReason = reason.trim().take(300)
+            require(cleanReason.length >= 2) { "Please provide a brief reason" }
+            val safeType = if (targetType in setOf("user", "post", "message", "status")) targetType else "user"
+            val reportId = newDocId("rep")
+            db.collection("reports").document(reportId).set(
+                mapOf(
+                    "reporterId" to uid,
+                    "targetType" to safeType,
+                    "targetId" to targetId,
+                    "reason" to cleanReason,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteMyAccount(): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+            val userSnap = userRef.get().await()
+            val handle = ImageUtils.normalizeHandle(userSnap.getString("username").orEmpty())
+
+            val batch = db.batch()
+            if (handle.length >= 2) {
+                val handleRef = db.collection("usernames").document(handle)
+                val handleSnap = handleRef.get().await()
+                if (handleSnap.exists() && handleSnap.getString("userId") == uid) {
+                    batch.delete(handleRef)
+                }
+            }
+            if (publicRef.get().await().exists()) {
+                batch.delete(publicRef)
+            }
+            if (userSnap.exists()) {
+                batch.delete(userRef)
+            }
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleFollow(targetProfile: PublicProfile): Result<Boolean> {
+        var docPath = "public_profiles/${targetProfile.userId}"
+        return try {
+            val uid = requireUserId()
+            require(uid != targetProfile.userId) { "You cannot follow yourself" }
+
+            val myPublicRef = db.collection("public_profiles").document(uid)
+            val targetPublicRef = db.collection("public_profiles").document(targetProfile.userId)
+            val followingEdgeRef = db.collection("users").document(uid)
+                .collection("following").document(targetProfile.userId)
+            val followerEdgeRef = targetPublicRef.collection("followers").document(uid)
+
+            val nowFollowing = db.runTransaction { tx ->
+                val followingSnap = tx.get(followingEdgeRef)
+                val targetSnap = tx.get(targetPublicRef)
+                val mySnap = tx.get(myPublicRef)
+
+                val currentlyFollowing = followingSnap.exists()
+                val nextFollowing = !currentlyFollowing
+                val delta = if (nextFollowing) 1L else -1L
+
+                val currentFollowers = targetSnap.getLong("followersCount") ?: 0L
+                val currentMyFollowing = mySnap.getLong("followingCount") ?: 0L
+                val nextFollowers = (currentFollowers + delta).coerceAtLeast(0L)
+                val nextMyFollowing = (currentMyFollowing + delta).coerceAtLeast(0L)
+
+                if (nextFollowing) {
+                    tx.set(
+                        followingEdgeRef,
+                        mapOf(
+                            "followerUid" to uid,
+                            "targetUid" to targetProfile.userId,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                    tx.set(
+                        followerEdgeRef,
+                        mapOf(
+                            "followerUid" to uid,
+                            "targetUid" to targetProfile.userId,
+                            "createdAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                } else {
+                    tx.delete(followingEdgeRef)
+                    tx.delete(followerEdgeRef)
+                }
+
+                tx.update(
+                    targetPublicRef,
+                    mapOf(
+                        "followersCount" to nextFollowers,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                tx.update(
+                    myPublicRef,
+                    mapOf(
+                        "followingCount" to nextMyFollowing,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                nextFollowing
+            }.await()
+
+            Result.success(nowFollowing)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun openOrCreateDirectChat(
+        myProfile: PublicProfile,
+        peerProfile: PublicProfile
+    ): Result<String> {
+        var docPath = "chats"
+        return try {
+            val uid = requireUserId()
+            require(peerProfile.userId.isNotBlank() && peerProfile.userId != uid) {
+                "Select another registered user to start a chat"
+            }
+            val ordered = listOf(uid, peerProfile.userId).sorted()
+            val chatId = "dm_${ordered[0]}_${ordered[1]}"
+            val chatRef = db.collection("chats").document(chatId)
             docPath = chatRef.path
+
             val existing = chatRef.get().await()
             if (!existing.exists()) {
                 val payload = mapOf(
-                    "userId" to uid,
-                    "peerId" to contact.id,
-                    "peerName" to contact.name.take(80),
-                    "peerHandle" to contact.username.take(40),
-                    "peerAvatarKey" to contact.avatarKey.take(64),
-                    "peerOnline" to contact.online,
-                    "peerLastSeenText" to contact.lastSeenText.take(80),
-                    "peerTyping" to false,
-                    "lastMessage" to "Say hi to ${contact.name}!",
-                    "lastMessageStatus" to "delivered",
-                    "lastMessageFromMe" to false,
-                    "unreadCount" to 0L,
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
+                    "isGroup" to false,
+                    "groupName" to "",
+                    "groupAvatarBase64" to "",
+                    "participantIds" to ordered,
+                    "adminIds" to ordered,
+                    "participantNames" to mapOf(
+                        uid to myProfile.displayName.ifBlank { "User" }.take(80),
+                        peerProfile.userId to peerProfile.displayName.ifBlank { "User" }.take(80)
+                    ),
+                    "participantHandles" to mapOf(
+                        uid to myProfile.username.ifBlank { "user" }.take(40),
+                        peerProfile.userId to peerProfile.username.ifBlank { "user" }.take(40)
+                    ),
+                    "typingUids" to emptyList<String>(),
+                    "unreadBy" to mapOf(uid to 0L, peerProfile.userId to 0L),
+                    "lastMessage" to "",
+                    "lastMessageSenderId" to "",
+                    "lastMessageStatus" to "sent",
                     "createdAt" to FieldValue.serverTimestamp(),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
+                // Wait for the parent chat doc commit before callers open listeners or send messages
                 chatRef.set(payload).await()
+            } else {
+                val existingParticipants = (existing.get("participantIds") as? List<*>)
+                    .orEmpty()
+                    .filterIsInstance<String>()
+                check(uid in existingParticipants) { "You do not have access to this conversation" }
             }
             Result.success(chatId)
         } catch (e: CancellationException) {
@@ -799,33 +1081,306 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun markChatOpened(chatId: String, currentMessages: List<ChatMessage>): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/chats/$chatId"
+    suspend fun createGroupChat(
+        myProfile: PublicProfile,
+        groupName: String,
+        selectedMembers: List<PublicProfile>,
+        groupAvatarBase64: String?
+    ): Result<String> {
+        var docPath = "chats"
         return try {
             val uid = requireUserId()
-            val chatRef = db.collection("users").document(uid).collection("chats").document(chatId)
+            val cleanGroupName = groupName.trim().take(80)
+            require(cleanGroupName.isNotEmpty()) { "Group name is required" }
+            val distinctPeers = selectedMembers.filter { it.userId != uid }.distinctBy { it.userId }
+            require(distinctPeers.isNotEmpty()) { "Select at least one member for the group" }
+
+            val allProfiles = listOf(myProfile) + distinctPeers
+            val participantIds = allProfiles.map { it.userId }.distinct()
+            val namesMap = allProfiles.associate { it.userId to it.displayName.ifBlank { "User" }.take(80) }
+            val handlesMap = allProfiles.associate { it.userId to it.username.ifBlank { "user" }.take(40) }
+            val unreadMap = participantIds.associateWith { if (it == uid) 0L else 1L }
+
+            val chatId = newDocId("grp")
+            val chatRef = db.collection("chats").document(chatId)
             docPath = chatRef.path
-            val batch = db.batch()
-            batch.update(
-                chatRef,
+
+            val cleanGroupAvatar = groupAvatarBase64?.takeIf { it.isNotBlank() } ?: ""
+            MediaBudget.assertWithinDocumentSafetyLimit(
+                label = "Group avatar",
+                mediaFields = listOf(cleanGroupAvatar),
+                textFields = listOf(cleanGroupName)
+            )
+            val payload = mapOf(
+                "isGroup" to true,
+                "groupName" to cleanGroupName,
+                "groupAvatarBase64" to cleanGroupAvatar,
+                "participantIds" to participantIds,
+                "adminIds" to listOf(uid),
+                "participantNames" to namesMap,
+                "participantHandles" to handlesMap,
+                "typingUids" to emptyList<String>(),
+                "unreadBy" to unreadMap,
+                "lastMessage" to "${myProfile.displayName.ifBlank { "Admin" }} created \"$cleanGroupName\"",
+                "lastMessageSenderId" to uid,
+                "lastMessageStatus" to "sent",
+                "lastMessageAt" to FieldValue.serverTimestamp(),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            chatRef.set(payload).await()
+            Result.success(chatId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addGroupMembers(
+        chat: ChatThread,
+        newMembers: List<PublicProfile>
+    ): Result<Unit> {
+        var docPath = "chats/${chat.id}"
+        return try {
+            val uid = requireUserId()
+            require(chat.groupChat && uid in chat.adminIds) { "Only group admins can add members" }
+            val toAdd = newMembers.filter { it.userId !in chat.participantIds }
+            if (toAdd.isEmpty()) return Result.success(Unit)
+
+            val updatedIds = (chat.participantIds + toAdd.map { it.userId }).distinct().take(50)
+            val updatedNames = chat.participantNames.toMutableMap().apply {
+                toAdd.forEach { put(it.userId, it.displayName.ifBlank { "User" }.take(80)) }
+            }
+            val updatedHandles = chat.participantHandles.toMutableMap().apply {
+                toAdd.forEach { put(it.userId, it.username.ifBlank { "user" }.take(40)) }
+            }
+            val updatedUnread = chat.unreadBy.toMutableMap().apply {
+                toAdd.forEach { put(it.userId, 0L) }
+            }
+
+            db.collection("chats").document(chat.id).update(
                 mapOf(
-                    "unreadCount" to 0L,
-                    "lastMessageStatus" to "seen",
+                    "participantIds" to updatedIds,
+                    "participantNames" to updatedNames,
+                    "participantHandles" to updatedHandles,
+                    "unreadBy" to updatedUnread,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            )
-            currentMessages
-                .filter { it.status != "seen" && it.senderId != uid }
-                .forEach { msg ->
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeGroupMember(
+        chat: ChatThread,
+        memberId: String
+    ): Result<Unit> {
+        var docPath = "chats/${chat.id}"
+        return try {
+            val uid = requireUserId()
+            require(chat.groupChat && uid in chat.adminIds) { "Only group admins can remove members" }
+            require(memberId != uid) { "Use Leave Group to remove yourself" }
+
+            val updatedIds = chat.participantIds.filterNot { it == memberId }
+            val updatedAdmins = chat.adminIds.filterNot { it == memberId }
+            val updatedNames = chat.participantNames.toMutableMap().apply { remove(memberId) }
+            val updatedHandles = chat.participantHandles.toMutableMap().apply { remove(memberId) }
+            val updatedUnread = chat.unreadBy.toMutableMap().apply { remove(memberId) }
+
+            db.collection("chats").document(chat.id).update(
+                mapOf(
+                    "participantIds" to updatedIds,
+                    "adminIds" to updatedAdmins,
+                    "participantNames" to updatedNames,
+                    "participantHandles" to updatedHandles,
+                    "unreadBy" to updatedUnread,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun renameGroup(chat: ChatThread, newName: String): Result<Unit> {
+        var docPath = "chats/${chat.id}"
+        return try {
+            val uid = requireUserId()
+            require(chat.groupChat && uid in chat.adminIds) { "Only group admins can rename the group" }
+            val clean = newName.trim().take(80)
+            require(clean.isNotEmpty()) { "Group name cannot be empty" }
+            db.collection("chats").document(chat.id).update(
+                mapOf(
+                    "groupName" to clean,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun leaveGroup(chat: ChatThread): Result<Unit> {
+        var docPath = "chats/${chat.id}"
+        return try {
+            val uid = requireUserId()
+            require(chat.groupChat) { "Only group chats can be left" }
+            val chatRef = db.collection("chats").document(chat.id)
+            val remainingIds = chat.participantIds.filterNot { it == uid }
+            if (remainingIds.isEmpty() && uid in chat.adminIds) {
+                chatRef.delete().await()
+                return Result.success(Unit)
+            }
+            var remainingAdmins = chat.adminIds.filterNot { it == uid }
+            if (remainingAdmins.isEmpty() && remainingIds.isNotEmpty()) {
+                remainingAdmins = listOf(remainingIds.first())
+            }
+            val updatedNames = chat.participantNames.toMutableMap().apply { remove(uid) }
+            val updatedHandles = chat.participantHandles.toMutableMap().apply { remove(uid) }
+            val updatedUnread = chat.unreadBy.toMutableMap().apply { remove(uid) }
+            val updatedTyping = chat.typingUids.filterNot { it == uid }
+
+            chatRef.update(
+                mapOf(
+                    "participantIds" to remainingIds,
+                    "adminIds" to remainingAdmins,
+                    "participantNames" to updatedNames,
+                    "participantHandles" to updatedHandles,
+                    "unreadBy" to updatedUnread,
+                    "typingUids" to updatedTyping,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun setTypingState(chatId: String, isTyping: Boolean, myGhostMode: Boolean): Result<Unit> {
+        var docPath = "chats/$chatId"
+        return try {
+            val uid = auth.currentUser?.uid ?: return Result.success(Unit)
+            val chatRef = db.collection("chats").document(chatId)
+            val shouldShowTyping = isTyping && !myGhostMode
+            chatRef.update(
+                mapOf(
+                    "typingUids" to if (shouldShowTyping) FieldValue.arrayUnion(uid) else FieldValue.arrayRemove(uid),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+            Result.success(Unit)
+        }
+    }
+
+    suspend fun markIncomingChatsDelivered(
+        chats: List<ChatThread>,
+        myGhostMode: Boolean
+    ) {
+        if (myGhostMode) return
+        val uid = auth.currentUser?.uid ?: return
+        val pending = chats.filter {
+            it.lastMessageSenderId.isNotBlank() &&
+                it.lastMessageSenderId != uid &&
+                it.lastMessageStatus == "sent"
+        }
+        if (pending.isEmpty()) return
+        try {
+            val batch = db.batch()
+            pending.take(15).forEach { chat ->
+                batch.update(
+                    db.collection("chats").document(chat.id),
+                    mapOf(
+                        "lastMessageStatus" to "delivered",
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }
+            batch.commit().await()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Exception) {
+        }
+    }
+
+    suspend fun markChatOpened(
+        chat: ChatThread,
+        currentMessages: List<ChatMessage>,
+        myGhostMode: Boolean
+    ): Result<Unit> {
+        var docPath = "chats/${chat.id}"
+        return try {
+            val uid = requireUserId()
+            val chatRef = db.collection("chats").document(chat.id)
+            docPath = chatRef.path
+
+            val batch = db.batch()
+            val hasUnreadForMe = (chat.unreadBy[uid] ?: 0L) > 0L
+            val canUpgradeLastStatus = !myGhostMode &&
+                chat.lastMessageSenderId.isNotBlank() &&
+                chat.lastMessageSenderId != uid &&
+                chat.lastMessageStatus != "seen"
+
+            if (hasUnreadForMe || canUpgradeLastStatus) {
+                val updatedUnread = chat.unreadBy.toMutableMap().apply { put(uid, 0L) }
+                val chatUpdates = mutableMapOf<String, Any>(
+                    "unreadBy" to updatedUnread,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+                if (canUpgradeLastStatus) {
+                    chatUpdates["lastMessageStatus"] = "seen"
+                }
+                batch.update(chatRef, chatUpdates)
+            }
+
+            val messagesToMarkSeen = if (!myGhostMode) {
+                currentMessages
+                    .filter { it.senderId != uid && (it.status != "seen" || uid !in it.seenBy) }
+                    .take(40)
+            } else {
+                emptyList()
+            }
+
+            if (messagesToMarkSeen.isNotEmpty()) {
+                val nowMs = System.currentTimeMillis()
+                messagesToMarkSeen.forEach { msg ->
+                    val nextSeenBy = msg.seenBy.toMutableMap().apply { put(uid, nowMs) }
                     batch.update(
                         chatRef.collection("messages").document(msg.id),
                         mapOf(
                             "status" to "seen",
+                            "seenBy" to nextSeenBy,
                             "updatedAt" to FieldValue.serverTimestamp()
                         )
                     )
                 }
-            batch.commit().await()
+            }
+
+            if (hasUnreadForMe || canUpgradeLastStatus || messagesToMarkSeen.isNotEmpty()) {
+                batch.commit().await()
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -836,34 +1391,92 @@ class PulseGramRepository(
     }
 
     suspend fun sendMessage(
-        chatId: String,
+        chat: ChatThread,
+        myProfile: PublicProfile,
         text: String,
         imageBase64: String? = null,
+        audioBase64: String? = null,
+        audioUrl: String? = null,
+        audioDurationSec: Long? = null,
         replyToId: String? = null,
         replyPreview: String? = null,
-        statusReplyRef: String? = null
+        statusReplyRef: String? = null,
+        forwarded: Boolean = false
     ): Result<String> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/chats/$chatId/messages"
+        var docPath = "chats/${chat.id}/messages"
         return try {
             val uid = requireUserId()
             val trimmed = text.trim().take(2000)
-            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank()) { "Cannot send empty message" }
+            val hasAudio = !audioBase64.isNullOrBlank() || !audioUrl.isNullOrBlank()
+            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio) {
+                "Cannot send empty message"
+            }
+            MediaBudget.assertWithinDocumentSafetyLimit(
+                label = "Message attachment",
+                mediaFields = listOf(imageBase64, audioBase64),
+                textFields = listOf(trimmed, replyPreview, statusReplyRef, audioUrl)
+            )
 
-            val chatRef = db.collection("users").document(uid).collection("chats").document(chatId)
+            val chatRef = db.collection("chats").document(chat.id)
+            val safeParticipants = (chat.participantIds + uid)
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sorted()
+                .take(50)
+
+            // Confirm parent chats/{chatId} doc with participantIds is committed BEFORE writing message
+            val parentSnap = chatRef.get().await()
+            if (!parentSnap.exists()) {
+                val initialNames = chat.participantNames.toMutableMap().apply {
+                    putIfAbsent(uid, myProfile.displayName.ifBlank { "User" }.take(80))
+                }
+                val initialHandles = chat.participantHandles.toMutableMap().apply {
+                    putIfAbsent(uid, myProfile.username.ifBlank { "user" }.take(40))
+                }
+                val initialUnread = safeParticipants.associateWith { 0L }
+                chatRef.set(
+                    mapOf(
+                        "isGroup" to chat.groupChat,
+                        "groupName" to chat.groupName.take(80),
+                        "groupAvatarBase64" to chat.groupAvatarBase64,
+                        "participantIds" to safeParticipants,
+                        "adminIds" to chat.adminIds.ifEmpty { safeParticipants },
+                        "participantNames" to initialNames,
+                        "participantHandles" to initialHandles,
+                        "typingUids" to emptyList<String>(),
+                        "unreadBy" to initialUnread,
+                        "lastMessage" to "",
+                        "lastMessageSenderId" to "",
+                        "lastMessageStatus" to "sent",
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+
             val msgId = newDocId("msg")
             val msgRef = chatRef.collection("messages").document(msgId)
             docPath = msgRef.path
 
+            val senderName = myProfile.displayName.ifBlank { "Pulse User" }.take(80)
             val msgPayload = mapOf(
-                "userId" to uid,
-                "chatId" to chatId,
+                "chatId" to chat.id,
                 "senderId" to uid,
+                "senderName" to senderName,
+                "participantIds" to safeParticipants,
                 "text" to trimmed,
                 "imageBase64" to imageBase64?.takeIf { it.isNotBlank() },
+                "audioBase64" to audioBase64?.takeIf { it.isNotBlank() },
+                "audioUrl" to audioUrl?.takeIf { it.isNotBlank() }?.take(500),
+                "audioDurationSec" to if (hasAudio) (audioDurationSec ?: 1L).coerceIn(0L, 180L) else null,
                 "replyToId" to replyToId?.takeIf { it.isNotBlank() }?.take(128),
                 "replyPreview" to replyPreview?.takeIf { it.isNotBlank() }?.take(240),
                 "statusReplyRef" to statusReplyRef?.takeIf { it.isNotBlank() }?.take(140),
                 "status" to "sent",
+                "reactions" to emptyMap<String, String>(),
+                "seenBy" to emptyMap<String, Long>(),
+                "forwarded" to if (forwarded) true else null,
                 "deleted" to false,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
@@ -871,24 +1484,28 @@ class PulseGramRepository(
 
             val preview = when {
                 trimmed.isNotEmpty() -> trimmed.take(500)
+                hasAudio -> "Voice note (${(audioDurationSec ?: 1L)}s)"
                 else -> "Photo"
             }
 
-            val batch = db.batch()
-            batch.set(msgRef, msgPayload)
-            batch.update(
-                chatRef,
+            val updatedUnread = safeParticipants.associateWith { participantId ->
+                if (participantId == uid) 0L else (chat.unreadBy[participantId] ?: 0L) + 1L
+            }
+            val nextTyping = chat.typingUids.filterNot { it == uid }
+
+            // Commit message after parent doc is guaranteed present, then update chat preview metadata
+            msgRef.set(msgPayload).await()
+            chatRef.update(
                 mapOf(
                     "lastMessage" to preview,
+                    "lastMessageSenderId" to uid,
                     "lastMessageStatus" to "sent",
-                    "lastMessageFromMe" to true,
-                    "unreadCount" to 0L,
                     "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "peerTyping" to false,
+                    "unreadBy" to updatedUnread,
+                    "typingUids" to nextTyping,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
-            )
-            batch.commit().await()
+            ).await()
             Result.success(msgId)
         } catch (e: CancellationException) {
             throw e
@@ -898,121 +1515,22 @@ class PulseGramRepository(
         }
     }
 
-    /**
-     * Simulates realistic live peer delivery -> seen receipts, typing indicator, and contextual reply
-     * so single-device testing immediately demonstrates real-time messaging responsiveness.
-     */
-    suspend fun triggerSimulatedPeerLifecycle(
-        chatId: String,
-        sentMessageId: String,
-        peerId: String,
-        peerName: String,
-        userText: String
-    ) {
-        try {
-            val uid = auth.currentUser?.uid ?: return
-            val chatRef = db.collection("users").document(uid).collection("chats").document(chatId)
-            val sentMsgRef = chatRef.collection("messages").document(sentMessageId)
-
-            // 1. Delivered receipt after 450ms
-            delay(450)
-            if (auth.currentUser?.uid != uid) return
-            db.batch().apply {
-                update(sentMsgRef, mapOf("status" to "delivered", "updatedAt" to FieldValue.serverTimestamp()))
-                update(chatRef, mapOf("unreadCount" to 0L, "lastMessageStatus" to "delivered", "updatedAt" to FieldValue.serverTimestamp()))
-            }.commit().await()
-
-            // 2. Seen blue double-check + live "typing..." indicator after 700ms
-            delay(700)
-            if (auth.currentUser?.uid != uid) return
-            db.batch().apply {
-                update(sentMsgRef, mapOf("status" to "seen", "updatedAt" to FieldValue.serverTimestamp()))
-                update(chatRef, mapOf("unreadCount" to 0L, "lastMessageStatus" to "seen", "updatedAt" to FieldValue.serverTimestamp()))
-            }.commit().await()
-
-            chatRef.update(
-                mapOf(
-                    "peerOnline" to true,
-                    "peerLastSeenText" to "Online",
-                    "peerTyping" to true,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-
-            // 3. Peer finishes typing after 1.6s and posts contextual reply
-            delay(1600)
-            if (auth.currentUser?.uid != uid) return
-
-            val replyText = buildContextualReply(peerName, userText)
-            val replyId = newDocId("msg")
-            val replyRef = chatRef.collection("messages").document(replyId)
-
-            val batch = db.batch()
-            batch.set(
-                replyRef,
-                mapOf(
-                    "userId" to uid,
-                    "chatId" to chatId,
-                    "senderId" to peerId,
-                    "text" to replyText,
-                    "status" to "seen",
-                    "deleted" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.update(
-                chatRef,
-                mapOf(
-                    "lastMessage" to replyText.take(500),
-                    "lastMessageStatus" to "seen",
-                    "lastMessageFromMe" to false,
-                    "unreadCount" to 0L,
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "peerTyping" to false,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            )
-            batch.commit().await()
-        } catch (e: CancellationException) {
-            throw e
-        } catch (e: Exception) {
-            // Non-fatal simulation step; log structured error if still signed in
-            if (auth.currentUser != null) {
-                handleFirestoreError(e, OperationType.UPDATE, "users/${auth.currentUser?.uid}/chats/$chatId")
-            }
-        }
-    }
-
-    private fun buildContextualReply(peerName: String, userText: String): String {
-        val lower = userText.lowercase()
-        val firstName = peerName.substringBefore(" ")
-        return when {
-            lower.contains("photo") || lower.contains("pic") || userText.isBlank() ->
-                "Love that shot! The framing looks super clean."
-            lower.contains("status") || lower.contains("story") ->
-                "Haha glad you caught my story! What are you up to right now?"
-            lower.contains("coffee") || lower.contains("meet") || lower.contains("hang") ->
-                "I'm down! Let's link up later today — ping me when you head out."
-            lower.contains("?") ->
-                "Good question — yes, totally on board with that! Let's make it happen."
-            else ->
-                "Got it! Thanks for the update — $firstName here, always around on PulseGram."
-        }
-    }
-
     suspend fun toggleReaction(chatId: String, message: ChatMessage, emoji: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/chats/$chatId/messages/${message.id}"
+        var docPath = "chats/$chatId/messages/${message.id}"
         return try {
             val uid = requireUserId()
-            val msgRef = db.collection("users").document(uid)
-                .collection("chats").document(chatId)
+            val msgRef = db.collection("chats").document(chatId)
                 .collection("messages").document(message.id)
             docPath = msgRef.path
-            val nextEmoji = if (message.reaction == emoji) "" else emoji
+            val updatedReactions = message.reactions.toMutableMap()
+            if (updatedReactions[uid] == emoji) {
+                updatedReactions.remove(uid)
+            } else {
+                updatedReactions[uid] = emoji
+            }
             msgRef.update(
                 mapOf(
-                    "reaction" to nextEmoji,
+                    "reactions" to updatedReactions,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -1026,11 +1544,10 @@ class PulseGramRepository(
     }
 
     suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/chats/$chatId/messages/$messageId"
+        var docPath = "chats/$chatId/messages/$messageId"
         return try {
-            val uid = requireUserId()
-            val msgRef = db.collection("users").document(uid)
-                .collection("chats").document(chatId)
+            requireUserId()
+            val msgRef = db.collection("chats").document(chatId)
                 .collection("messages").document(messageId)
             docPath = msgRef.path
             msgRef.update(
@@ -1038,7 +1555,9 @@ class PulseGramRepository(
                     "deleted" to true,
                     "text" to "This message was unsent",
                     "imageBase64" to "",
-                    "drawableKey" to "",
+                    "audioBase64" to "",
+                    "audioUrl" to "",
+                    "audioDurationSec" to 0L,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -1052,41 +1571,41 @@ class PulseGramRepository(
     }
 
     suspend fun createPost(
-        profile: UserProfile,
+        profile: PublicProfile,
         caption: String,
         location: String,
-        imageBase64: String?,
-        drawableKey: String?
+        imageBase64: String?
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/posts"
+        var docPath = "posts"
         return try {
             val uid = requireUserId()
-            require(!imageBase64.isNullOrBlank() || !drawableKey.isNullOrBlank()) {
-                "Please select a photo for your post"
-            }
+            val cleanImage = imageBase64?.takeIf { it.isNotBlank() }
+                ?: throw IllegalArgumentException("Please select a photo from your gallery")
+            val safeAvatar = profile.avatarBase64.takeIf { it.length <= MediaBudget.MAX_AVATAR_BASE64_CHARS }.orEmpty()
+            MediaBudget.assertWithinDocumentSafetyLimit(
+                label = "Post image",
+                mediaFields = listOf(safeAvatar, cleanImage),
+                textFields = listOf(caption.trim().take(1000), location.trim().take(100))
+            )
             val postId = newDocId("post")
-            val postRef = db.collection("users").document(uid).collection("posts").document(postId)
+            val postRef = db.collection("posts").document(postId)
             docPath = postRef.path
 
             val payload = mapOf(
-                "userId" to uid,
                 "authorId" to uid,
-                "authorName" to profile.displayName.ifBlank { "Pulse Creator" }.take(80),
+                "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
                 "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
-                "authorAvatarKey" to "teal",
-                "authorAvatarBase64" to profile.avatarBase64.takeIf { it.isNotBlank() },
-                "imageBase64" to imageBase64?.takeIf { it.isNotBlank() },
-                "drawableKey" to drawableKey?.takeIf { it.isNotBlank() },
+                "authorAvatarBase64" to safeAvatar,
+                "imageBase64" to cleanImage,
                 "caption" to caption.trim().take(1000),
-                "location" to location.trim().takeIf { it.isNotEmpty() }?.take(100),
+                "location" to location.trim().take(100),
+                "likedByUids" to emptyList<String>(),
                 "likesCount" to 0L,
-                "likedByMe" to false,
-                "savedByMe" to false,
                 "commentsCount" to 0L,
+                "discoverable" to true,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
-
+            )
             postRef.set(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1097,21 +1616,46 @@ class PulseGramRepository(
         }
     }
 
+    suspend fun deletePost(postId: String): Result<Unit> {
+        var docPath = "posts/$postId"
+        return try {
+            requireUserId()
+            db.collection("posts").document(postId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun toggleLike(post: FeedPost): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/posts/${post.id}"
+        var docPath = "posts/${post.id}"
         return try {
             val uid = requireUserId()
-            val postRef = db.collection("users").document(uid).collection("posts").document(post.id)
+            val postRef = db.collection("posts").document(post.id)
             docPath = postRef.path
-            val nextLiked = !post.likedByMe
-            val nextCount = (post.likesCount + if (nextLiked) 1L else -1L).coerceAtLeast(0L)
-            postRef.update(
-                mapOf(
-                    "likesCount" to nextCount,
-                    "likedByMe" to nextLiked,
-                    "updatedAt" to FieldValue.serverTimestamp()
+
+            db.runTransaction { tx ->
+                val snap = tx.get(postRef)
+                val currentLiked = (snap.get("likedByUids") as? List<*>)
+                    ?.filterIsInstance<String>()
+                    .orEmpty()
+                val nextList = if (uid in currentLiked) {
+                    currentLiked.filterNot { it == uid }
+                } else {
+                    (currentLiked + uid).distinct()
+                }
+                tx.update(
+                    postRef,
+                    mapOf(
+                        "likedByUids" to nextList,
+                        "likesCount" to nextList.size.toLong(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
+            }.await()
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -1121,34 +1665,42 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun toggleSave(post: FeedPost): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/posts/${post.id}"
+    suspend fun toggleSave(postId: String, currentlySaved: Boolean): Result<Boolean> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/saved_posts/$postId"
         return try {
             val uid = requireUserId()
-            val postRef = db.collection("users").document(uid).collection("posts").document(post.id)
-            docPath = postRef.path
-            postRef.update(
-                mapOf(
-                    "savedByMe" to !post.savedByMe,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
-            Result.success(Unit)
+            val savedRef = db.collection("users").document(uid)
+                .collection("saved_posts").document(postId)
+            docPath = savedRef.path
+            val nextSaved = !currentlySaved
+            if (nextSaved) {
+                savedRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "postId" to postId,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } else {
+                savedRef.delete().await()
+            }
+            Result.success(nextSaved)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
-            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            handleFirestoreError(e, OperationType.WRITE, docPath)
             Result.failure(e)
         }
     }
 
-    suspend fun addComment(post: FeedPost, profile: UserProfile, text: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/posts/${post.id}/comments"
+    suspend fun addComment(post: FeedPost, profile: PublicProfile, text: String): Result<Unit> {
+        var docPath = "posts/${post.id}/comments"
         return try {
             val uid = requireUserId()
-            val cleanText = text.trim().take(500)
-            require(cleanText.isNotEmpty()) { "Comment cannot be empty" }
-            val postRef = db.collection("users").document(uid).collection("posts").document(post.id)
+            val clean = text.trim().take(500)
+            require(clean.isNotEmpty()) { "Comment cannot be empty" }
+
+            val postRef = db.collection("posts").document(post.id)
             val commentId = newDocId("c")
             val commentRef = postRef.collection("comments").document(commentId)
             docPath = commentRef.path
@@ -1157,12 +1709,12 @@ class PulseGramRepository(
             batch.set(
                 commentRef,
                 mapOf(
-                    "userId" to uid,
                     "postId" to post.id,
                     "authorId" to uid,
-                    "authorName" to profile.displayName.ifBlank { "Pulse Creator" }.take(80),
+                    "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
                     "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
-                    "text" to cleanText,
+                    "text" to clean,
+                    "discoverable" to true,
                     "createdAt" to FieldValue.serverTimestamp()
                 )
             )
@@ -1184,7 +1736,7 @@ class PulseGramRepository(
     }
 
     suspend fun createStatus(
-        profile: UserProfile,
+        profile: PublicProfile,
         textStatus: Boolean,
         textContent: String,
         gradientIndex: Int,
@@ -1192,38 +1744,47 @@ class PulseGramRepository(
         imageBase64: String?,
         caption: String
     ): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/statuses"
+        var docPath = "statuses"
         return try {
             val uid = requireUserId()
             if (textStatus) {
-                require(textContent.trim().isNotEmpty()) { "Status text cannot be empty" }
+                require(textContent.isNotBlank()) { "Status message cannot be empty" }
             } else {
-                require(!imageBase64.isNullOrBlank()) { "Please select an image for your photo status" }
+                require(!imageBase64.isNullOrBlank()) { "Please pick an image for your status" }
             }
-            val statusId = newDocId("st")
-            val ref = db.collection("users").document(uid).collection("statuses").document(statusId)
-            docPath = ref.path
-            val expiresAt = System.currentTimeMillis() + 24L * 60L * 60L * 1000L
 
+            val statusId = newDocId("st")
+            val ref = db.collection("statuses").document(statusId)
+            docPath = ref.path
+
+            val cleanStatusImage = imageBase64?.takeIf { it.isNotBlank() } ?: ""
+            val safeAvatar = profile.avatarBase64.takeIf { it.length <= MediaBudget.MAX_AVATAR_BASE64_CHARS }.orEmpty()
+            MediaBudget.assertWithinDocumentSafetyLimit(
+                label = "Status image",
+                mediaFields = listOf(safeAvatar, cleanStatusImage),
+                textFields = listOf(textContent.trim().take(350), caption.trim().take(240))
+            )
+            val now = System.currentTimeMillis()
             val payload = mapOf(
-                "userId" to uid,
                 "authorId" to uid,
-                "authorName" to profile.displayName.ifBlank { "Pulse Creator" }.take(80),
+                "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
                 "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
-                "authorAvatarKey" to "teal",
+                "authorAvatarBase64" to safeAvatar,
                 "textStatus" to textStatus,
-                "textContent" to textContent.trim().takeIf { it.isNotEmpty() }?.take(350),
+                "textContent" to textContent.trim().take(350),
                 "gradientIndex" to gradientIndex.toLong().coerceIn(0L, 10L),
                 "fontStyleIndex" to fontStyleIndex.toLong().coerceIn(0L, 5L),
-                "imageBase64" to imageBase64?.takeIf { it.isNotBlank() },
-                "caption" to caption.trim().takeIf { it.isNotEmpty() }?.take(240),
-                "viewedByMe" to true,
-                "viewerNames" to listOf<String>(),
-                "expiresAtMs" to expiresAt,
+                "imageBase64" to cleanStatusImage,
+                "caption" to caption.trim().take(240),
+                "viewerIds" to emptyList<String>(),
+                "viewerNames" to emptyList<String>(),
+                "viewerTimestamps" to emptyMap<String, Long>(),
+                "reactions" to emptyMap<String, String>(),
+                "discoverable" to true,
+                "expiresAtMs" to (now + 24L * 60L * 60L * 1000L),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
-            ).filterValues { it != null } as Map<String, Any>
-
+            )
             ref.set(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -1234,22 +1795,238 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun markStatusViewed(status: StatusStory, viewerName: String): Result<Unit> {
-        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/statuses/${status.id}"
+    suspend fun markStatusViewed(
+        status: StatusStory,
+        viewerName: String,
+        myGhostMode: Boolean
+    ): Result<Unit> {
+        var docPath = "statuses/${status.id}"
         return try {
             val uid = requireUserId()
-            if (status.viewedByMe) return Result.success(Unit)
-            val ref = db.collection("users").document(uid).collection("statuses").document(status.id)
-            docPath = ref.path
-            val updatedViewers = if (viewerName.isNotBlank() && !status.viewerNames.contains(viewerName) && status.viewerNames.size < 50) {
-                status.viewerNames + viewerName
-            } else {
-                status.viewerNames
+            // Ghost Mode: do NOT record my view on someone else's status
+            if (myGhostMode || status.authorId == uid || uid in status.viewerIds) {
+                return Result.success(Unit)
             }
+            val ref = db.collection("statuses").document(status.id)
+            docPath = ref.path
+            val cleanViewerName = viewerName.ifBlank { "Pulse User" }.take(60)
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                val ids = (snap.get("viewerIds") as? List<*>).orEmpty().filterIsInstance<String>()
+                val names = (snap.get("viewerNames") as? List<*>).orEmpty().filterIsInstance<String>()
+                val rawTimestamps = snap.get("viewerTimestamps") as? Map<*, *>
+                val timestamps = mutableMapOf<String, Long>()
+                rawTimestamps?.forEach { (k, v) ->
+                    if (k is String && v is Number) timestamps[k] = v.toLong()
+                }
+                if (uid !in ids) {
+                    timestamps[uid] = System.currentTimeMillis()
+                    tx.update(
+                        ref,
+                        mapOf(
+                            "viewerIds" to (ids + uid).take(200),
+                            "viewerNames" to (names + cleanViewerName).take(200),
+                            "viewerTimestamps" to timestamps,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun toggleStatusReaction(
+        statusId: String,
+        emoji: String
+    ): Result<Unit> {
+        var docPath = "statuses/$statusId"
+        return try {
+            val uid = requireUserId()
+            val cleanEmoji = emoji.trim().take(16)
+            require(cleanEmoji.isNotEmpty()) { "Reaction cannot be empty" }
+            val ref = db.collection("statuses").document(statusId)
+            docPath = ref.path
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) return@runTransaction
+                val raw = snap.get("reactions") as? Map<*, *>
+                val current = mutableMapOf<String, String>()
+                raw?.forEach { (k, v) ->
+                    if (k is String && v is String && k.isNotBlank() && v.isNotBlank()) {
+                        current[k] = v
+                    }
+                }
+                if (current[uid] == cleanEmoji) {
+                    current.remove(uid)
+                } else {
+                    if (current.size >= 200 && uid !in current) {
+                        return@runTransaction
+                    }
+                    current[uid] = cleanEmoji
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "reactions" to current,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteStatus(statusId: String): Result<Unit> {
+        var docPath = "statuses/$statusId"
+        return try {
+            requireUserId()
+            db.collection("statuses").document(statusId).delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun replyToStatus(
+        status: StatusStory,
+        myProfile: PublicProfile,
+        directory: List<PublicProfile>,
+        replyText: String
+    ): Result<String> {
+        return try {
+            val uid = requireUserId()
+            val cleanReply = replyText.trim()
+            require(cleanReply.isNotEmpty()) { "Reply cannot be empty" }
+            val authorProfile = directory.firstOrNull { it.userId == status.authorId }
+                ?: PublicProfile(
+                    userId = status.authorId,
+                    displayName = status.authorName,
+                    username = status.authorHandle,
+                    avatarBase64 = status.authorAvatarBase64
+                )
+
+            val chatId = openOrCreateDirectChat(myProfile, authorProfile).getOrThrow()
+            val chatSnap = db.collection("chats").document(chatId).get().await()
+            val chat = chatSnap.toObject(ChatThread::class.java)?.copy(id = chatId) ?: ChatThread(
+                id = chatId,
+                participantIds = listOf(uid, status.authorId).distinct().sorted(),
+                adminIds = listOf(uid, status.authorId).distinct().sorted()
+            )
+            val statusLabel = if (status.textStatus) {
+                "Status: \"${status.textContent.take(60)}\""
+            } else {
+                "Photo Status: ${status.caption.ifBlank { "Shared story" }.take(60)}"
+            }
+            sendMessage(
+                chat = chat,
+                myProfile = myProfile,
+                text = cleanReply,
+                statusReplyRef = statusLabel
+            ).getOrThrow()
+            Result.success(chatId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            Result.failure(e)
+        }
+    }
+
+    // --- WebRTC 1-on-1 Call Signaling ---
+
+    fun observeActiveCalls(userId: String): Flow<List<CallSession>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "calls"
+        emitAll(
+            db.collection("calls")
+                .whereArrayContains("participantIds", uid)
+                .limit(20)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    fun observeIceCandidates(userId: String, callId: String): Flow<List<IceCandidateDoc>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "calls/$callId/candidates"
+        emitAll(
+            db.collection("calls").document(callId).collection("candidates")
+                .whereArrayContains("participantIds", uid)
+                .limit(120)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(IceCandidateDoc::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    suspend fun createCallOffer(
+        callId: String,
+        myProfile: PublicProfile,
+        callee: PublicProfile,
+        callType: String,
+        offerSdp: String
+    ): Result<Unit> {
+        var docPath = "calls/$callId"
+        return try {
+            val uid = requireUserId()
+            require(callee.userId != uid) { "Cannot call yourself" }
+            val ref = db.collection("calls").document(callId)
+            docPath = ref.path
+            val payload = mapOf(
+                "callerId" to uid,
+                "callerName" to myProfile.displayName.ifBlank { "Pulse User" }.take(80),
+                "callerAvatarBase64" to myProfile.avatarBase64,
+                "calleeId" to callee.userId,
+                "calleeName" to callee.displayName.ifBlank { "Pulse User" }.take(80),
+                "calleeAvatarBase64" to callee.avatarBase64,
+                "participantIds" to listOf(uid, callee.userId),
+                "callType" to if (callType == "video") "video" else "voice",
+                "status" to "ringing",
+                "offerSdp" to offerSdp.take(24000),
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            ref.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun answerCall(callId: String, answerSdp: String): Result<Unit> {
+        var docPath = "calls/$callId"
+        return try {
+            requireUserId()
+            val ref = db.collection("calls").document(callId)
+            docPath = ref.path
             ref.update(
                 mapOf(
-                    "viewedByMe" to true,
-                    "viewerNames" to updatedViewers,
+                    "answerSdp" to answerSdp.take(24000),
+                    "status" to "connecting",
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -1262,28 +2039,156 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun replyToStatus(status: StatusStory, contacts: List<Contact>, replyText: String): Result<String> {
-        val targetContact = contacts.firstOrNull { it.id == status.authorId }
-            ?: Contact(
-                id = status.authorId,
-                name = status.authorName,
-                username = status.authorHandle,
-                avatarKey = status.authorAvatarKey,
-                online = true,
-                lastSeenText = "Online"
-            )
-        val chatResult = openOrCreateChatWithContact(targetContact)
-        val chatId = chatResult.getOrElse { return Result.failure(it) }
-        val statusSummary = if (status.textStatus) {
-            "Status: ${status.textContent.take(60)}"
-        } else {
-            "Photo status${if (status.caption.isNotBlank()) ": ${status.caption.take(40)}" else ""}"
+    suspend fun updateCallStatus(callId: String, status: String): Result<Unit> {
+        var docPath = "calls/$callId"
+        return try {
+            requireUserId()
+            val ref = db.collection("calls").document(callId)
+            docPath = ref.path
+            ref.update(
+                mapOf(
+                    "status" to status,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
         }
-        val msgResult = sendMessage(
-            chatId = chatId,
-            text = replyText,
-            statusReplyRef = statusSummary
-        )
-        return msgResult.map { chatId }
+    }
+
+    suspend fun sendIceCandidate(
+        callId: String,
+        participantIds: List<String>,
+        sdpMid: String,
+        sdpMLineIndex: Int,
+        candidate: String
+    ): Result<Unit> {
+        var docPath = "calls/$callId/candidates"
+        return try {
+            val uid = requireUserId()
+            val candRef = db.collection("calls").document(callId)
+                .collection("candidates").document(newDocId("ice"))
+            docPath = candRef.path
+            candRef.set(
+                mapOf(
+                    "participantIds" to participantIds,
+                    "senderId" to uid,
+                    "sdpMid" to sdpMid.take(64),
+                    "sdpMLineIndex" to sdpMLineIndex.coerceIn(0, 32),
+                    "candidate" to candidate.take(2048),
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun logCallEventInChat(
+        callId: String,
+        myProfile: PublicProfile,
+        peer: PublicProfile,
+        callType: String,
+        callStatus: String
+    ): Result<String> {
+        var docPath = "chats"
+        return try {
+            val uid = requireUserId()
+            if (peer.userId.isBlank() || peer.userId == uid) {
+                return Result.success("")
+            }
+            val safeCallType = if (callType == "video") "video" else "voice"
+            val safeCallStatus = when (callStatus) {
+                "missed", "declined", "failed", "ended" -> callStatus
+                else -> "missed"
+            }
+            val chatId = openOrCreateDirectChat(myProfile, peer).getOrThrow()
+            val chatRef = db.collection("chats").document(chatId)
+            val safeCallId = callId.replace(Regex("[^a-zA-Z0-9_\\-]"), "").take(100)
+            val msgId = "callmsg_$safeCallId"
+            val msgRef = chatRef.collection("messages").document(msgId)
+            docPath = msgRef.path
+
+            val existingMsg = msgRef.get().await()
+            if (existingMsg.exists()) {
+                return Result.success(msgId)
+            }
+
+            val chatSnap = chatRef.get().await()
+            val chat = chatSnap.toObject(ChatThread::class.java)?.copy(id = chatId)
+            val safeParticipants = (chat?.participantIds.orEmpty() + listOf(uid, peer.userId))
+                .map { it.trim() }
+                .filter { it.isNotBlank() }
+                .distinct()
+                .sorted()
+                .take(50)
+
+            val label = when (safeCallStatus) {
+                "missed" -> if (safeCallType == "video") "Missed video call" else "Missed voice call"
+                "declined" -> if (safeCallType == "video") "Declined video call" else "Declined voice call"
+                "failed" -> if (safeCallType == "video") "Failed video call" else "Failed voice call"
+                else -> if (safeCallType == "video") "Video call" else "Voice call"
+            }
+            val senderName = myProfile.displayName.ifBlank { "Pulse User" }.take(80)
+            msgRef.set(
+                mapOf(
+                    "chatId" to chatId,
+                    "senderId" to uid,
+                    "senderName" to senderName,
+                    "participantIds" to safeParticipants,
+                    "text" to label,
+                    "status" to "sent",
+                    "reactions" to emptyMap<String, String>(),
+                    "seenBy" to emptyMap<String, Long>(),
+                    "messageType" to "call",
+                    "callType" to safeCallType,
+                    "callStatus" to safeCallStatus,
+                    "callId" to safeCallId,
+                    "deleted" to false,
+                    "createdAt" to FieldValue.serverTimestamp(),
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+
+            val currentUnread = chat?.unreadBy.orEmpty()
+            val updatedUnread = safeParticipants.associateWith { participantId ->
+                if (participantId == uid) {
+                    currentUnread[participantId] ?: 0L
+                } else {
+                    (currentUnread[participantId] ?: 0L) + if (safeCallStatus == "missed") 1L else 0L
+                }
+            }
+            chatRef.update(
+                mapOf(
+                    "lastMessage" to label,
+                    "lastMessageSenderId" to uid,
+                    "lastMessageStatus" to "sent",
+                    "lastMessageAt" to FieldValue.serverTimestamp(),
+                    "unreadBy" to updatedUnread,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(msgId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    companion object {
+        const val MAX_PINNED_CHATS = 3
+        const val MAX_CUSTOM_TAGS = 12
+        const val MESSAGE_PAGE_SIZE = 30L
+        const val POST_PAGE_SIZE = 20L
     }
 }

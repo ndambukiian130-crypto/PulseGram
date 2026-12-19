@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -10,6 +11,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -19,14 +21,18 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.PeopleOutline
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -37,6 +43,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -46,41 +54,68 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.example.data.Contact
 import com.example.data.FeedPost
+import com.example.data.ImageUtils
+import com.example.data.PublicProfile
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 
 @Composable
 fun ExploreTabScreen(
-    contacts: List<Contact>,
+    myProfile: PublicProfile?,
+    directory: List<PublicProfile>,
     posts: List<FeedPost>,
-    onToggleFollow: (Contact) -> Unit,
-    onMessageContact: (Contact) -> Unit,
+    followingIds: Set<String>,
+    savedPostIds: Set<String>,
+    currentUserId: String,
+    ghostModeEnabled: Boolean,
+    onToggleFollow: (PublicProfile) -> Unit,
+    onMessageUser: (PublicProfile) -> Unit,
     onToggleLike: (FeedPost) -> Unit,
-    onToggleSave: (FeedPost) -> Unit
+    onToggleSave: (FeedPost, Boolean) -> Unit,
+    onDeletePost: (String) -> Unit,
+    onOpenUserProfile: (PublicProfile) -> Unit = {},
+    hasMorePosts: Boolean = false,
+    isLoadingMorePosts: Boolean = false,
+    onLoadMorePosts: () -> Unit = {}
 ) {
+    val context = LocalContext.current
+    val listState = rememberLazyListState()
     var searchQuery by remember { mutableStateOf("") }
     var selectedPost by remember { mutableStateOf<FeedPost?>(null) }
 
-    val filteredContacts = remember(contacts, searchQuery) {
-        val q = searchQuery.trim().lowercase()
-        contacts.filter {
+    val directoryById = remember(directory, myProfile, currentUserId) {
+        buildMap {
+            directory.forEach { put(it.userId, it) }
+            if (myProfile != null) put(currentUserId, myProfile)
+        }
+    }
+
+    val emailQueryHash = remember(searchQuery) {
+        val trimmed = searchQuery.trim()
+        if (trimmed.contains("@") && trimmed.contains(".")) ImageUtils.sha256Hex(trimmed) else ""
+    }
+
+    val filteredUsers = remember(directory, searchQuery, emailQueryHash) {
+        val q = searchQuery.trim().removePrefix("@").lowercase()
+        directory.filter {
             q.isEmpty() ||
-                it.name.lowercase().contains(q) ||
+                it.displayName.lowercase().contains(q) ||
                 it.username.lowercase().contains(q) ||
-                it.bio.lowercase().contains(q)
+                it.bio.lowercase().contains(q) ||
+                (emailQueryHash.isNotEmpty() && it.emailHash == emailQueryHash)
         }
     }
 
     val filteredPosts = remember(posts, searchQuery) {
-        val q = searchQuery.trim().lowercase()
+        val q = searchQuery.trim().removePrefix("@").lowercase()
         posts.filter {
             q.isEmpty() ||
                 it.caption.lowercase().contains(q) ||
@@ -92,8 +127,38 @@ fun ExploreTabScreen(
 
     val postRows = remember(filteredPosts) { filteredPosts.chunked(3) }
 
+    fun shareInviteLink() {
+        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+            type = "text/plain"
+            putExtra(
+                Intent.EXTRA_TEXT,
+                "Join me on PulseGram! Download the app, sign in with Google, and search for @${myProfile?.username ?: "pulse_user"}."
+            )
+        }
+        context.startActivity(Intent.createChooser(shareIntent, "Share Invite Link"))
+    }
+
+    val shouldPrefetchMorePosts by remember(hasMorePosts, isLoadingMorePosts, searchQuery, posts.size) {
+        derivedStateOf {
+            val total = listState.layoutInfo.totalItemsCount
+            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
+            hasMorePosts &&
+                !isLoadingMorePosts &&
+                searchQuery.isBlank() &&
+                posts.isNotEmpty() &&
+                total > 3 &&
+                lastVisible >= total - 2
+        }
+    }
+    LaunchedEffect(shouldPrefetchMorePosts) {
+        if (shouldPrefetchMorePosts) {
+            onLoadMorePosts()
+        }
+    }
+
     Scaffold(containerColor = MaterialTheme.colorScheme.background) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
@@ -105,16 +170,33 @@ fun ExploreTabScreen(
                         .fillMaxWidth()
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
-                    Text(
-                        text = "Explore & People",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onBackground
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Explore & People",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        OutlinedButton(
+                            onClick = { shareInviteLink() },
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            modifier = Modifier.testTag("share_invite_link_button")
+                        ) {
+                            Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text("Share Invite Link", style = MaterialTheme.typography.labelLarge)
+                        }
+                    }
+
                     Spacer(modifier = Modifier.height(10.dp))
                     OutlinedTextField(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search people, @usernames, or posts...") },
+                        placeholder = { Text("Search @username, name, or email...") },
                         leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
                         trailingIcon = {
                             if (searchQuery.isNotEmpty()) {
@@ -140,24 +222,74 @@ fun ExploreTabScreen(
 
             item(key = "people_section_title") {
                 Text(
-                    text = "PEOPLE DIRECTORY",
+                    text = "PEOPLE DIRECTORY (${filteredUsers.size})",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                 )
             }
 
-            item(key = "people_carousel") {
-                LazyRow(
-                    contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    items(filteredContacts, key = { it.id }) { contact ->
-                        ContactDirectoryCard(
-                            contact = contact,
-                            onToggleFollow = { onToggleFollow(contact) },
-                            onMessageClick = { onMessageContact(contact) }
-                        )
+            if (filteredUsers.isEmpty()) {
+                item(key = "empty_people") {
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = MaterialTheme.colorScheme.surface,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 8.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(20.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PeopleOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(36.dp)
+                            )
+                            Spacer(modifier = Modifier.height(8.dp))
+                            Text(
+                                text = if (directory.isEmpty()) "No other users have joined yet" else "No matching users",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Share your invite link so friends can sign in and connect with you in real time.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(12.dp))
+                            Button(
+                                onClick = { shareInviteLink() },
+                                shape = RoundedCornerShape(12.dp)
+                            ) {
+                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Invite Friends")
+                            }
+                        }
+                    }
+                }
+            } else {
+                item(key = "people_carousel") {
+                    LazyRow(
+                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        items(filteredUsers, key = { it.userId }) { user ->
+                            UserDirectoryCard(
+                                user = user,
+                                isFollowing = user.userId in followingIds,
+                                showOnline = !ghostModeEnabled && !user.ghostMode && user.online,
+                                onCardClick = { onOpenUserProfile(user) },
+                                onToggleFollow = { onToggleFollow(user) },
+                                onMessageClick = { onMessageUser(user) }
+                            )
+                        }
                     }
                 }
             }
@@ -171,54 +303,104 @@ fun ExploreTabScreen(
                 )
             }
 
-            items(postRows.size) { rowIndex ->
-                val rowPosts = postRows[rowIndex]
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 2.dp, vertical = 1.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    rowPosts.forEach { post ->
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .aspectRatio(1f)
-                                .clickable { selectedPost = post }
-                        ) {
-                            PulseMediaImage(
-                                imageBase64 = post.imageBase64,
-                                drawableKey = post.drawableKey,
-                                contentDescription = post.caption,
-                                contentScale = ContentScale.Crop,
-                                modifier = Modifier.fillMaxSize()
-                            )
-                            Row(
+            if (postRows.isEmpty()) {
+                item(key = "empty_explore_posts") {
+                    Text(
+                        text = if (posts.isEmpty()) "No community posts shared yet." else "No posts match your search.",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp)
+                    )
+                }
+            } else {
+                items(postRows.size) { rowIndex ->
+                    val rowPosts = postRows[rowIndex]
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 2.dp, vertical = 1.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        rowPosts.forEach { post ->
+                            Box(
                                 modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(6.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.Black.copy(alpha = 0.55f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    .weight(1f)
+                                    .aspectRatio(1f)
+                                    .clickable { selectedPost = post }
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Favorite,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(12.dp)
+                                PulseMediaImage(
+                                    imageBase64 = post.imageBase64,
+                                    contentDescription = post.caption,
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.fillMaxSize()
                                 )
-                                Text(
-                                    text = post.likesCount.toString(),
-                                    color = Color.White,
-                                    style = MaterialTheme.typography.labelSmall
-                                )
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(6.dp)
+                                        .clip(RoundedCornerShape(8.dp))
+                                        .background(Color.Black.copy(alpha = 0.55f))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Favorite,
+                                        contentDescription = null,
+                                        tint = Color.White,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Text(
+                                        text = post.likesCount.toString(),
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                }
                             }
                         }
+                        repeat(3 - rowPosts.size) {
+                            Spacer(modifier = Modifier.weight(1f))
+                        }
                     }
-                    repeat(3 - rowPosts.size) {
-                        Spacer(modifier = Modifier.weight(1f))
+                }
+                if ((hasMorePosts && searchQuery.isBlank()) || isLoadingMorePosts) {
+                    item(key = "explore_load_more_posts") {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 12.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (isLoadingMorePosts) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier
+                                        .padding(vertical = 10.dp)
+                                        .testTag("explore_loading_more_indicator")
+                                ) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(18.dp),
+                                        strokeWidth = 2.dp,
+                                        color = MaterialTheme.colorScheme.primary
+                                    )
+                                    Text(
+                                        text = "Loading more posts...",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else {
+                                OutlinedButton(
+                                    onClick = onLoadMorePosts,
+                                    modifier = Modifier
+                                        .defaultMinSize(minHeight = 48.dp)
+                                        .testTag("explore_load_more_posts_button")
+                                ) {
+                                    Text("Load more posts")
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -226,43 +408,75 @@ fun ExploreTabScreen(
     }
 
     selectedPost?.let { post ->
-        val latest = posts.firstOrNull { it.id == post.id } ?: post
-        Dialog(
-            onDismissRequest = { selectedPost = null },
-            properties = DialogProperties(usePlatformDefaultWidth = false)
-        ) {
-            Surface(
-                color = MaterialTheme.colorScheme.surface,
-                shape = MaterialTheme.shapes.large,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(16.dp)
+        val latest = posts.firstOrNull { it.id == post.id }
+        if (latest == null) {
+            selectedPost = null
+        } else {
+            val isLiked = currentUserId in latest.likedByUids
+            val isSaved = latest.id in savedPostIds
+            Dialog(
+                onDismissRequest = { selectedPost = null },
+                properties = DialogProperties(usePlatformDefaultWidth = false)
             ) {
-                Column {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 12.dp, vertical = 6.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "@${latest.authorHandle}",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        IconButton(onClick = { selectedPost = null }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Close post")
+                Surface(
+                    color = MaterialTheme.colorScheme.surface,
+                    shape = MaterialTheme.shapes.large,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp)
+                ) {
+                    Column {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 6.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = "@${latest.authorHandle}",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            IconButton(onClick = { selectedPost = null }) {
+                                Icon(Icons.Filled.Close, contentDescription = "Close post")
+                            }
                         }
+                        FeedPostCard(
+                            post = latest,
+                            authorAvatarBase64 = directoryById[latest.authorId]?.avatarBase64 ?: latest.authorAvatarBase64,
+                            isLiked = isLiked,
+                            isSaved = isSaved,
+                            isOwnPost = latest.authorId == currentUserId,
+                            onLikeClick = { onToggleLike(latest) },
+                            onDoubleTapLike = { if (!isLiked) onToggleLike(latest) },
+                            onCommentClick = { selectedPost = null },
+                            onSaveClick = { onToggleSave(latest, isSaved) },
+                            onDeleteClick = {
+                                onDeletePost(latest.id)
+                                selectedPost = null
+                            },
+                            onShareClick = {
+                                val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                    type = "text/plain"
+                                    putExtra(Intent.EXTRA_TEXT, "@${latest.authorHandle} on PulseGram: ${latest.caption}")
+                                }
+                                context.startActivity(Intent.createChooser(shareIntent, "Share post"))
+                            },
+                            onAuthorClick = {
+                                if (latest.authorId != currentUserId) {
+                                    val target = directoryById[latest.authorId] ?: PublicProfile(
+                                        userId = latest.authorId,
+                                        displayName = latest.authorName,
+                                        username = latest.authorHandle,
+                                        avatarBase64 = latest.authorAvatarBase64
+                                    )
+                                    selectedPost = null
+                                    onOpenUserProfile(target)
+                                }
+                            }
+                        )
                     }
-                    FeedPostCard(
-                        post = latest,
-                        onLikeClick = { onToggleLike(latest) },
-                        onDoubleTapLike = { if (!latest.likedByMe) onToggleLike(latest) },
-                        onCommentClick = { selectedPost = null },
-                        onSaveClick = { onToggleSave(latest) },
-                        onShareClick = {}
-                    )
                 }
             }
         }
@@ -270,8 +484,11 @@ fun ExploreTabScreen(
 }
 
 @Composable
-private fun ContactDirectoryCard(
-    contact: Contact,
+private fun UserDirectoryCard(
+    user: PublicProfile,
+    isFollowing: Boolean,
+    showOnline: Boolean,
+    onCardClick: () -> Unit,
     onToggleFollow: () -> Unit,
     onMessageClick: () -> Unit
 ) {
@@ -279,28 +496,32 @@ private fun ContactDirectoryCard(
         shape = MaterialTheme.shapes.medium,
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)),
-        modifier = Modifier.width(210.dp)
+        modifier = Modifier
+            .width(210.dp)
+            .clickable(onClick = onCardClick)
+            .testTag("directory_user_card_${user.userId}")
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
             PulseAvatar(
-                name = contact.name,
-                avatarKey = contact.avatarKey,
+                name = user.displayName,
+                colorSeed = user.userId,
+                avatarBase64 = user.avatarBase64,
                 size = 56.dp,
-                online = contact.online
+                online = showOnline
             )
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = contact.name,
+                text = user.displayName,
                 style = MaterialTheme.typography.titleSmall,
                 color = MaterialTheme.colorScheme.onSurface,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
             Text(
-                text = "@${contact.username}",
+                text = "@${user.username}",
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.primary,
                 maxLines = 1,
@@ -308,7 +529,7 @@ private fun ContactDirectoryCard(
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = contact.bio.ifBlank { contact.about },
+                text = user.bio.ifBlank { user.about },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,
@@ -320,14 +541,14 @@ private fun ContactDirectoryCard(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                if (contact.following) {
+                if (isFollowing) {
                     OutlinedButton(
                         onClick = onToggleFollow,
                         contentPadding = PaddingValues(horizontal = 8.dp),
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .height(48.dp)
                     ) {
                         Text("Following", maxLines = 1, style = MaterialTheme.typography.labelSmall)
                     }
@@ -338,7 +559,7 @@ private fun ContactDirectoryCard(
                         shape = RoundedCornerShape(10.dp),
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .height(48.dp)
                     ) {
                         Text("Follow", maxLines = 1, style = MaterialTheme.typography.labelSmall)
                     }
@@ -352,13 +573,13 @@ private fun ContactDirectoryCard(
                     contentPadding = PaddingValues(horizontal = 8.dp),
                     shape = RoundedCornerShape(10.dp),
                     modifier = Modifier
-                        .height(40.dp)
-                        .testTag("message_contact_${contact.id}")
+                        .height(48.dp)
+                        .testTag("message_user_${user.userId}")
                 ) {
                     Icon(
                         imageVector = Icons.AutoMirrored.Filled.Chat,
-                        contentDescription = "Message ${contact.name}",
-                        modifier = Modifier.size(16.dp)
+                        contentDescription = "Message ${user.displayName}",
+                        modifier = Modifier.size(18.dp)
                     )
                 }
             }
