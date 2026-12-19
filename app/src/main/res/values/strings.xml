@@ -1,0 +1,13 @@
+<resources>
+    <string name="app_name">PulseGram</string>
+    <string name="tab_chats">Chats</string>
+    <string name="tab_feed">Feed</string>
+    <string name="tab_status">Status</string>
+    <string name="tab_explore">Explore</string>
+    <string name="tab_profile">Profile</string>
+    <string name="sign_in_google">Sign in with Google</string>
+    <string name="online_label">Online</string>
+    <string name="typing_label">typing...</string>
+    <string name="no_chats_title">No conversations yet</string>
+    <string name="no_posts_title">Your feed is quiet</string>
+</resources>

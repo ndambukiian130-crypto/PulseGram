@@ -1,0 +1,6 @@
+{
+  "name": "PulseGram",
+  "description": "Real-time social messaging, 24-hour stories, and photo feed combining WhatsApp and Instagram.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
