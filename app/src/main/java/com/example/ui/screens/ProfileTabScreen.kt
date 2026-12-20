@@ -101,6 +101,7 @@ import com.example.data.ImageUtils
 import com.example.data.PrivateUser
 import com.example.data.PublicProfile
 import com.example.notifications.PulseNotificationHelper
+import com.example.notifications.PushRelayConfig
 import com.example.ui.components.GhostIcon
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
@@ -866,7 +867,14 @@ private fun ProfileSettingsScreen(
                                     append(if (hasNotificationPermission) "Permission granted" else "Notification permission needed")
                                     append(" • ")
                                     append(if (fcmToken.isNotBlank()) "FCM token synced" else "Syncing FCM token...")
-                                    append("\nNote: In-app pop-up banners work live. Background pushes when closed require an external FCM sender on Firebase's $0 Spark plan.")
+                                    append("\n")
+                                    append(
+                                        if (PushRelayConfig.PUSH_RELAY_URL.trim().startsWith("https://", ignoreCase = true)) {
+                                            "Push relay configured • Tap-to-open alerts ready."
+                                        } else {
+                                            "Messages channel ready • Set PUSH_RELAY_URL in PushRelayConfig for closed-app pushes via Cloudflare Worker or OneSignal."
+                                        }
+                                    )
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant

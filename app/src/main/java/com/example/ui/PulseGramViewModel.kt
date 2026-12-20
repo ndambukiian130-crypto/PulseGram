@@ -31,6 +31,10 @@ import com.example.data.VoicePlaybackState
 import com.example.data.VoiceRecordingState
 import com.example.data.WebRtcCallManager
 import com.example.data.WebRtcIcePhase
+import com.example.notifications.HttpPushNotificationSender
+import com.example.notifications.PushNotificationPayload
+import com.example.notifications.PushNotificationSender
+import com.example.notifications.RecipientTokenResolver
 import com.google.firebase.firestore.DocumentSnapshot
 import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
@@ -62,7 +66,9 @@ class PulseGramViewModel(
     val currentUserId: String,
     private val themePreferences: ThemePreferences,
     appContext: Context,
-    private val mediaUploadAdapter: MediaUploadAdapter = FirestoreInlineMediaAdapter()
+    private val mediaUploadAdapter: MediaUploadAdapter = FirestoreInlineMediaAdapter(),
+    private val pushNotificationSender: PushNotificationSender = HttpPushNotificationSender(),
+    private val recipientTokenResolver: RecipientTokenResolver = RecipientTokenResolver { null }
 ) : ViewModel() {
 
     private val voiceAudioManager = VoiceAudioManager(appContext, viewModelScope)
@@ -134,6 +140,8 @@ class PulseGramViewModel(
 
     private var initializedChatBaseline = false
     private val knownChatSnapshots = mutableMapOf<String, Long>()
+    private var pendingFcmToken: String? = null
+    private var workspaceReady = false
 
     private val _dismissedCallIds = MutableStateFlow<Set<String>>(emptySet())
     private val appliedIceIds = mutableSetOf<String>()
@@ -435,6 +443,13 @@ class PulseGramViewModel(
     init {
         viewModelScope.launch {
             repository.ensureUserWorkspace()
+                .onSuccess {
+                    workspaceReady = true
+                    pendingFcmToken?.let { token ->
+                        pendingFcmToken = null
+                        repository.saveFcmToken(token)
+                    }
+                }
                 .onFailure { emitToast(it.localizedMessage ?: "Unable to initialize workspace") }
         }
 
@@ -550,8 +565,49 @@ class PulseGramViewModel(
     }
 
     fun saveFcmToken(token: String) {
+        val clean = token.trim().take(512)
+        if (clean.isEmpty()) return
+        if (!workspaceReady) {
+            pendingFcmToken = clean
+        }
         viewModelScope.launch {
-            repository.saveFcmToken(token)
+            repository.saveFcmToken(clean)
+        }
+    }
+
+    private fun dispatchPushNotification(
+        chatId: String,
+        participantIds: List<String>,
+        senderName: String,
+        preview: String
+    ) {
+        if (!pushNotificationSender.isConfigured) return
+        val recipients = participantIds
+            .filter { it.isNotBlank() && it != currentUserId }
+            .distinct()
+        if (recipients.isEmpty()) return
+
+        val safeSender = senderName.ifBlank { "Pulse User" }.take(80)
+        val safePreview = preview.ifBlank { "New message" }.take(240)
+        // Only send { recipientToken, senderName, chatId, preview }; never leak typing, seen, or Ghost Mode state.
+        viewModelScope.launch {
+            recipients.forEach { recipientUid ->
+                try {
+                    val token = recipientTokenResolver.resolveToken(recipientUid)?.trim().orEmpty()
+                    pushNotificationSender.sendPush(
+                        PushNotificationPayload(
+                            recipientToken = token,
+                            senderName = safeSender,
+                            chatId = chatId,
+                            preview = safePreview
+                        )
+                    )
+                } catch (ce: CancellationException) {
+                    throw ce
+                } catch (e: Exception) {
+                    Log.w(TAG, "Push dispatch failed for recipient $recipientUid", e)
+                }
+            }
         }
     }
 
@@ -962,16 +1018,24 @@ class PulseGramViewModel(
             val uploaded = mediaUploadAdapter.prepareVoiceNote(file, durationSec)
             file.delete()
             uploaded.onSuccess { payload ->
+                val myProf = resolveMyPublicProfile()
                 repository.sendMessage(
                     chat = chat,
-                    myProfile = resolveMyPublicProfile(),
+                    myProfile = myProf,
                     text = "",
                     audioBase64 = payload.audioBase64,
                     audioUrl = payload.audioUrl,
                     audioDurationSec = payload.durationSec,
                     replyToId = replyToId,
                     replyPreview = replyPreview
-                ).onFailure {
+                ).onSuccess {
+                    dispatchPushNotification(
+                        chatId = chat.id,
+                        participantIds = chat.participantIds,
+                        senderName = myProf.displayName,
+                        preview = "Voice note (${payload.durationSec}s)"
+                    )
+                }.onFailure {
                     emitToast(it.localizedMessage ?: "Failed to send voice note")
                 }
             }.onFailure {
@@ -1359,6 +1423,12 @@ class PulseGramViewModel(
                 replyPreview = replyPreview
             ).onSuccess {
                 _pendingMessages.value = _pendingMessages.value.filterNot { it.localId == localId }
+                dispatchPushNotification(
+                    chatId = chat.id,
+                    participantIds = chat.participantIds,
+                    senderName = myProf.displayName,
+                    preview = trimmed.ifEmpty { "Photo" }
+                )
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: "Failed to send"
                 _pendingMessages.value = _pendingMessages.value.map {
@@ -1402,6 +1472,18 @@ class PulseGramViewModel(
                     forwarded = true
                 ).onSuccess {
                     successCount++
+                    val preview = when {
+                        source.text.isNotBlank() -> source.text
+                        source.audioBase64.isNotBlank() || source.audioUrl.isNotBlank() ->
+                            "Voice note (${source.audioDurationSec.coerceAtLeast(1L)}s)"
+                        else -> "Photo"
+                    }
+                    dispatchPushNotification(
+                        chatId = targetChat.id,
+                        participantIds = targetChat.participantIds,
+                        senderName = myProf.displayName,
+                        preview = preview
+                    )
                 }.onFailure { err ->
                     lastError = err.localizedMessage
                 }
@@ -1619,12 +1701,19 @@ class PulseGramViewModel(
         onSent: (String) -> Unit
     ) {
         viewModelScope.launch {
+            val myProf = resolveMyPublicProfile()
             repository.replyToStatus(
                 status = status,
-                myProfile = resolveMyPublicProfile(),
+                myProfile = myProf,
                 directory = directoryState.value,
                 replyText = replyText
             ).onSuccess { chatId ->
+                dispatchPushNotification(
+                    chatId = chatId,
+                    participantIds = listOf(currentUserId, status.authorId),
+                    senderName = myProf.displayName,
+                    preview = replyText.trim()
+                )
                 emitToast("Reply sent to ${status.authorName}")
                 onSent(chatId)
             }.onFailure {

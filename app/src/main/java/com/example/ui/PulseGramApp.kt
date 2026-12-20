@@ -5,6 +5,7 @@ import android.content.Context
 import android.content.ContextWrapper
 import android.content.pm.PackageManager
 import android.os.Build
+import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
@@ -151,7 +152,10 @@ private tailrec fun Context?.findFragmentActivity(): FragmentActivity? = when (t
 }
 
 @Composable
-fun AppContent() {
+fun AppContent(
+    pendingNotificationChatId: String? = null,
+    onPendingNotificationChatConsumed: () -> Unit = {}
+) {
     val context = LocalContext.current
     val themePreferences = remember(context) { ThemePreferences(context.applicationContext) }
     val persistedDarkTheme by themePreferences.darkThemeFlow.collectAsStateWithLifecycle(initialValue = true)
@@ -174,7 +178,9 @@ fun AppContent() {
             key(uid) {
                 PulseGramMainHost(
                     currentUserId = uid,
-                    themePreferences = themePreferences
+                    themePreferences = themePreferences,
+                    pendingNotificationChatId = pendingNotificationChatId,
+                    onPendingNotificationChatConsumed = onPendingNotificationChatConsumed
                 )
             }
         }
@@ -184,7 +190,9 @@ fun AppContent() {
 @Composable
 private fun PulseGramMainHost(
     currentUserId: String,
-    themePreferences: ThemePreferences
+    themePreferences: ThemePreferences,
+    pendingNotificationChatId: String? = null,
+    onPendingNotificationChatConsumed: () -> Unit = {}
 ) {
     val viewModel: PulseGramViewModel = viewModel(
         key = currentUserId,
@@ -280,11 +288,15 @@ private fun PulseGramMainHost(
         }
         lockCheckedOnLaunch = true
         requestNotificationPermissionIfNeeded()
-        FirebaseMessaging.getInstance().token.addOnSuccessListener { token ->
-            if (!token.isNullOrBlank()) {
-                viewModel.saveFcmToken(token)
+        FirebaseMessaging.getInstance().token
+            .addOnSuccessListener { token ->
+                if (!token.isNullOrBlank()) {
+                    viewModel.saveFcmToken(token)
+                }
             }
-        }
+            .addOnFailureListener { err ->
+                Log.w("PulseFCM", "Unable to fetch FCM registration token", err)
+            }
     }
 
     DisposableEffect(lifecycleOwner, biometricLockEnabled) {
@@ -299,13 +311,17 @@ private fun PulseGramMainHost(
                 }
                 Lifecycle.Event.ON_STOP -> {
                     wasBackgrounded = true
+                    PulseNotificationHelper.activeForegroundChatId = null
                     viewModel.onAppBackground()
                 }
                 else -> Unit
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        onDispose {
+            PulseNotificationHelper.activeForegroundChatId = null
+            lifecycleOwner.lifecycle.removeObserver(observer)
+        }
     }
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.CHATS) }
@@ -363,6 +379,27 @@ private fun PulseGramMainHost(
     val activeComments = (activeCommentsState as? UiState.Success)?.data.orEmpty()
 
     val openChat = chats.firstOrNull { it.id == activeChatId }
+
+    DisposableEffect(openChat?.id) {
+        PulseNotificationHelper.activeForegroundChatId = openChat?.id
+        onDispose {
+            if (PulseNotificationHelper.activeForegroundChatId == openChat?.id) {
+                PulseNotificationHelper.activeForegroundChatId = null
+            }
+        }
+    }
+
+    LaunchedEffect(pendingNotificationChatId, chatsState, lockCheckedOnLaunch, isAppLocked, biometricLockEnabled) {
+        val targetChatId = pendingNotificationChatId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!lockCheckedOnLaunch || (isAppLocked && biometricLockEnabled)) return@LaunchedEffect
+        val loadedChats = (chatsState as? UiState.Success)?.data ?: return@LaunchedEffect
+        val targetChat = loadedChats.firstOrNull { it.id == targetChatId }
+        if (targetChat != null) {
+            currentTab = PulseTab.CHATS
+            viewModel.openChat(targetChat, emptyList())
+        }
+        onPendingNotificationChatConsumed()
+    }
 
     LaunchedEffect(openChat?.id, activeMessages, ghostModeEnabled) {
         val chat = openChat ?: return@LaunchedEffect
