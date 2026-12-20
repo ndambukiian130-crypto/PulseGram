@@ -171,7 +171,7 @@ class VoiceAudioManager(
         return if (file != null && file.exists() && file.length() > 0L) {
             file to elapsedSec
         } else {
-            file?.delete()
+            PulseE2eeCrypto.scrubTempAudioFile(file)
             null
         }
     }
@@ -190,7 +190,7 @@ class VoiceAudioManager(
             }
         }
         recorder = null
-        recordingFile?.delete()
+        PulseE2eeCrypto.scrubTempAudioFile(recordingFile)
         recordingFile = null
         _recordingState.value = VoiceRecordingState(isRecording = false, elapsedSec = 0, recordedBytes = 0L)
     }
@@ -200,6 +200,7 @@ class VoiceAudioManager(
         audioBase64: String,
         audioUrl: String,
         fallbackDurationSec: Long,
+        chatId: String = "",
         onError: (String) -> Unit
     ) {
         val current = _playbackState.value
@@ -230,7 +231,16 @@ class VoiceAudioManager(
             try {
                 val player = MediaPlayer()
                 if (audioBase64.isNotBlank()) {
-                    val bytes = Base64.decode(audioBase64, Base64.DEFAULT)
+                    val bytes = if (PulseE2eeCrypto.isEncryptedPayload(audioBase64)) {
+                        PulseE2eeCrypto.decryptAudioBytes(chatId, audioBase64)
+                    } else {
+                        Base64.decode(audioBase64, Base64.DEFAULT)
+                    }
+                    if (bytes.isEmpty()) {
+                        player.release()
+                        onError("Could not decrypt voice note")
+                        return@launch
+                    }
                     val tempFile = File(appContext.cacheDir, "play_${messageId.take(16)}.m4a")
                     tempFile.writeBytes(bytes)
                     playbackFile = tempFile
@@ -366,7 +376,7 @@ class VoiceAudioManager(
             }
         }
         mediaPlayer = null
-        playbackFile?.delete()
+        PulseE2eeCrypto.scrubTempAudioFile(playbackFile)
         playbackFile = null
         _playbackState.value = VoicePlaybackState(speed = preferredSpeed, voiceFilter = preferredFilterName)
     }

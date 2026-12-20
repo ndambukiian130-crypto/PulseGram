@@ -72,7 +72,9 @@ import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
 import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
@@ -82,6 +84,9 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Star
+import androidx.compose.material.icons.filled.StarBorder
+import androidx.compose.material.icons.filled.Timer
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Visibility
@@ -89,6 +94,8 @@ import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -110,6 +117,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -137,12 +145,16 @@ import com.example.data.AttachmentReadResult
 import com.example.data.ChatMessage
 import com.example.data.ChatThemeConfig
 import com.example.data.ChatThread
+import com.example.data.CursorPaginationMerger
+import com.example.data.EphemeralTimerOption
 import com.example.data.FileAttachmentUtils
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.MediaBudget
 import com.example.data.PendingMessage
+import com.example.data.reconcilePendingMessages
 import com.example.data.PublicProfile
+import com.example.data.PulseE2eeCrypto
 import com.example.data.VoicePlaybackState
 import com.example.data.VoiceRecordingState
 import com.example.ui.components.FullScreenImageLightbox
@@ -154,6 +166,7 @@ import com.example.ui.components.formatTimeHHMM
 import com.example.ui.theme.LocalPulseColors
 import com.example.ui.theme.PulseCoral
 import com.example.ui.theme.PulseViolet
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.Locale
 
@@ -198,7 +211,10 @@ fun ChatThreadScreen(
     onCycleVoiceFilter: () -> Unit = {},
     onStartCall: (peer: PublicProfile, isVideo: Boolean) -> Unit,
     onToggleReaction: (ChatMessage, String) -> Unit,
+    onToggleStarMessage: (ChatMessage) -> Unit = {},
     onDeleteMessage: (String) -> Unit,
+    onSetEphemeralTimer: (Long) -> Unit = {},
+    onPurgeExpiredMessages: (List<String>) -> Unit = {},
     onOpenUserProfile: (PublicProfile) -> Unit = {},
     allChats: List<ChatThread> = emptyList(),
     onForwardMessage: (ChatMessage, List<ChatThread>, () -> Unit) -> Unit = { _, _, _ -> },
@@ -209,6 +225,8 @@ fun ChatThreadScreen(
     chatThemeConfig: ChatThemeConfig = ChatThemeConfig(),
     isDarkTheme: Boolean = true,
     onUpdateChatTheme: (ChatThemeConfig?) -> Unit = {},
+    targetJumpMessageId: String? = null,
+    onTargetJumpMessageConsumed: () -> Unit = {},
     onToast: (String) -> Unit
 ) {
     BackHandler { onBack() }
@@ -236,12 +254,46 @@ fun ChatThreadScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showSharedMediaSheet by remember { mutableStateOf(false) }
     var showAttachmentSheet by remember { mutableStateOf(false) }
+    var showE2eeInfoDialog by remember { mutableStateOf(false) }
+    var showEphemeralTimerDialog by remember { mutableStateOf(false) }
+    var showOverflowMenu by remember { mutableStateOf(false) }
+    var lastSendClickMs by remember { mutableLongStateOf(0L) }
+    var lastSendFingerprint by remember { mutableStateOf("") }
+    var highlightedMessageId by remember { mutableStateOf<String?>(null) }
     var oversizedAttachment by remember { mutableStateOf<Triple<Uri, String, Long>?>(null) }
+    var nowMs by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    val filteredMessages = remember(messages, searchQuery) {
+    val hasEphemeralMessages = remember(messages) {
+        messages.any { it.expiresAtMs > 0L }
+    }
+    LaunchedEffect(chat.id, hasEphemeralMessages, messages.size) {
+        nowMs = System.currentTimeMillis()
+        val initialExpired = messages
+            .filter { PulseE2eeCrypto.isMessageExpired(it, nowMs) }
+            .map { it.id }
+        if (initialExpired.isNotEmpty()) {
+            onPurgeExpiredMessages(initialExpired)
+        }
+        if (!hasEphemeralMessages) return@LaunchedEffect
+        while (true) {
+            delay(1000L)
+            val tickNow = System.currentTimeMillis()
+            nowMs = tickNow
+            val expiredIds = messages
+                .filter { PulseE2eeCrypto.isMessageExpired(it, tickNow) }
+                .map { it.id }
+            if (expiredIds.isNotEmpty()) {
+                onPurgeExpiredMessages(expiredIds)
+            }
+        }
+    }
+
+    val filteredMessages = remember(messages, searchQuery, nowMs) {
+        val deduplicated = CursorPaginationMerger.deduplicateCallMessages(messages)
+            .filterNot { PulseE2eeCrypto.isMessageExpired(it, nowMs) }
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) messages
-        else messages.filter {
+        if (q.isEmpty()) deduplicated
+        else deduplicated.filter {
             !it.deleted && (
                 it.text.lowercase().contains(q) ||
                     it.senderName.lowercase().contains(q) ||
@@ -254,8 +306,12 @@ fun ChatThreadScreen(
             it.senderId == currentUserId && !it.deleted && it.messageType != "call"
         }?.id
     }
-    val chatPending = remember(pendingMessages, chat.id) {
-        pendingMessages.filter { it.chatId == chat.id }
+    val chatPending = remember(pendingMessages, chat.id, filteredMessages) {
+        reconcilePendingMessages(
+            pending = pendingMessages,
+            confirmedMessages = filteredMessages,
+            chatIdFilter = chat.id
+        )
     }
     val canLoadMore = hasMoreMessages && searchQuery.isBlank()
     val sharedMedia = remember(messages) {
@@ -491,6 +547,22 @@ fun ChatThreadScreen(
         previousPendingCount = chatPending.size
     }
 
+    LaunchedEffect(targetJumpMessageId, filteredMessages) {
+        val targetId = targetJumpMessageId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        val idx = filteredMessages.indexOfFirst { it.id == targetId }
+        if (idx >= 0) {
+            val offset = if (canLoadMore || isLoadingMoreMessages) 1 else 0
+            initialScrollDone = true
+            listState.animateScrollToItem((idx + offset).coerceAtLeast(0))
+            highlightedMessageId = targetId
+            onTargetJumpMessageConsumed()
+            delay(2_200L)
+            if (highlightedMessageId == targetId) {
+                highlightedMessageId = null
+            }
+        }
+    }
+
     val shouldPrefetchOlder by remember(canLoadMore, isLoadingMoreMessages, initialScrollDone) {
         derivedStateOf {
             initialScrollDone &&
@@ -555,40 +627,30 @@ fun ChatThreadScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                            Text(
-                                text = headerSubtitle,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (activeTypers.isNotEmpty() || (!ghostModeEnabled && !chat.groupChat && peerProfile?.ghostMode != true && peerProfile?.online == true)) {
-                                    MaterialTheme.colorScheme.primary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                fontWeight = if (activeTypers.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = "End-to-end encrypted",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = headerSubtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (activeTypers.isNotEmpty() || (!ghostModeEnabled && !chat.groupChat && peerProfile?.ghostMode != true && peerProfile?.online == true)) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    },
+                                    fontWeight = if (activeTypers.isNotEmpty()) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
-                    }
-                    if (ghostModeEnabled) {
-                        GhostIcon(
-                            tint = PulseViolet,
-                            modifier = Modifier
-                                .padding(horizontal = 4.dp)
-                                .size(18.dp),
-                            contentDescription = "Ghost Mode active"
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            showSearchBar = !showSearchBar
-                            if (!showSearchBar) searchQuery = ""
-                        },
-                        modifier = Modifier.testTag("chat_search_toggle_button")
-                    ) {
-                        Icon(
-                            imageVector = if (showSearchBar) Icons.Filled.Close else Icons.Filled.Search,
-                            contentDescription = if (showSearchBar) "Close search" else "Search messages"
-                        )
                     }
                     if (!chat.groupChat && peerId != null) {
                         val callTarget = peerProfile ?: PublicProfile(
@@ -628,62 +690,216 @@ fun ChatThreadScreen(
                             Icon(Icons.Filled.Videocam, contentDescription = "Video call")
                         }
                     }
-                    IconButton(
-                        onClick = { showThemeSheet = true },
-                        modifier = Modifier.testTag("chat_theme_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Palette,
-                            contentDescription = "Chat wallpaper and theme color",
-                            tint = if (chatThemeConfig.accentIndex != 0 || chatThemeConfig.wallpaperIndex != 0 || chatThemeConfig.useCustomPhoto) {
-                                chatAccent
-                            } else {
-                                MaterialTheme.colorScheme.onSurface
-                            }
-                        )
-                    }
-                    IconButton(
-                        onClick = {
-                            val transcript = buildString {
-                                appendLine("=== PulseGram Chat Transcript ===")
-                                appendLine("Chat: $chatTitle")
-                                appendLine("Exported: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date())}")
-                                appendLine("=================================")
-                                appendLine()
-                                filteredMessages.forEach { msg ->
-                                    val time = msg.createdAt?.toDate()?.let { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(it) } ?: "00:00"
-                                    val sender = msg.senderName.ifBlank { "User" }
-                                    val content = when {
-                                        msg.deleted -> "[Message unsent]"
-                                        msg.messageType == "call" -> "[Call: ${msg.text}]"
-                                        msg.audioBase64.isNotBlank() || msg.audioUrl.isNotBlank() -> "[Voice note (${msg.audioDurationSec}s)]"
-                                        msg.imageBase64.isNotBlank() -> "[Photo attachment] ${msg.text}"
-                                        else -> msg.text
+                    Box {
+                        IconButton(
+                            onClick = { showOverflowMenu = true },
+                            modifier = Modifier.testTag("chat_overflow_menu_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.MoreVert,
+                                contentDescription = "More chat options"
+                            )
+                        }
+                        DropdownMenu(
+                            expanded = showOverflowMenu,
+                            onDismissRequest = { showOverflowMenu = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(if (showSearchBar) "Close search" else "Search messages") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = if (showSearchBar) Icons.Filled.Close else Icons.Filled.Search,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showSearchBar = !showSearchBar
+                                    if (!showSearchBar) searchQuery = ""
+                                },
+                                modifier = Modifier.testTag("chat_search_toggle_button")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Chat wallpaper & theme") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Palette,
+                                        contentDescription = null,
+                                        tint = if (chatThemeConfig.accentIndex != 0 || chatThemeConfig.wallpaperIndex != 0 || chatThemeConfig.useCustomPhoto) {
+                                            chatAccent
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurface
+                                        }
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showThemeSheet = true
+                                },
+                                modifier = Modifier.testTag("chat_theme_button")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Encryption details") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Lock,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showE2eeInfoDialog = true
+                                },
+                                modifier = Modifier.testTag("chat_e2ee_badge")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Disappearing messages") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Timer,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showEphemeralTimerDialog = true
+                                },
+                                modifier = Modifier.testTag("chat_overflow_ephemeral_button")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (chat.groupChat) "Group info & media" else "Shared media") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Info,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    if (chat.groupChat) showGroupInfoSheet = true else showSharedMediaSheet = true
+                                },
+                                modifier = Modifier.testTag("group_info_button")
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Export chat history") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Description,
+                                        contentDescription = null
+                                    )
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    val transcript = buildString {
+                                        appendLine("=== PulseGram Chat Transcript ===")
+                                        appendLine("Chat: $chatTitle")
+                                        appendLine("Exported: ${java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.getDefault()).format(java.util.Date())}")
+                                        appendLine("=================================")
+                                        appendLine()
+                                        filteredMessages.forEach { msg ->
+                                            val time = msg.createdAt?.toDate()?.let { java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(it) } ?: "00:00"
+                                            val sender = msg.senderName.ifBlank { "User" }
+                                            val content = when {
+                                                msg.deleted -> "[Message unsent]"
+                                                msg.messageType == "call" -> "[Call: ${msg.text}]"
+                                                msg.audioBase64.isNotBlank() || msg.audioUrl.isNotBlank() -> "[Voice note (${msg.audioDurationSec}s)]"
+                                                msg.imageBase64.isNotBlank() -> "[Photo attachment] ${msg.text}"
+                                                else -> msg.text
+                                            }
+                                            append("[$time] $sender: $content\n")
+                                        }
                                     }
-                                    append("[$time] $sender: $content\n")
-                                }
-                            }
-                            val intent = Intent(Intent.ACTION_SEND).apply {
-                                type = "text/plain"
-                                putExtra(Intent.EXTRA_SUBJECT, "Chat Transcript - $chatTitle")
-                                putExtra(Intent.EXTRA_TEXT, transcript)
-                            }
-                            context.startActivity(Intent.createChooser(intent, "Export chat history as text"))
-                        },
-                        modifier = Modifier.testTag("export_chat_history_button")
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_SUBJECT, "Chat Transcript - $chatTitle")
+                                        putExtra(Intent.EXTRA_TEXT, transcript)
+                                    }
+                                    context.startActivity(Intent.createChooser(intent, "Export chat history as text"))
+                                },
+                                modifier = Modifier.testTag("export_chat_history_button")
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .padding(horizontal = 12.dp, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier
+                            .weight(1f)
+                            .minimumInteractiveComponentSize()
+                            .clip(RoundedCornerShape(8.dp))
+                            .clickable { showE2eeInfoDialog = true }
+                            .padding(horizontal = 4.dp, vertical = 4.dp)
+                            .testTag("chat_e2ee_privacy_strip")
                     ) {
                         Icon(
-                            imageVector = Icons.Filled.Description,
-                            contentDescription = "Export chat history as text"
+                            imageVector = Icons.Filled.Lock,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(13.dp)
                         )
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = "AES-256-GCM encrypted",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        if (ghostModeEnabled) {
+                            Spacer(modifier = Modifier.width(6.dp))
+                            GhostIcon(
+                                tint = PulseViolet,
+                                modifier = Modifier.size(14.dp),
+                                contentDescription = "Ghost Mode active"
+                            )
+                        }
                     }
-                    IconButton(
-                        onClick = {
-                            if (chat.groupChat) showGroupInfoSheet = true else showSharedMediaSheet = true
-                        },
-                        modifier = Modifier.testTag("group_info_button")
+                    val ephemeralOption = EphemeralTimerOption.fromSeconds(chat.ephemeralTtlSec)
+                    val ephemeralActive = chat.ephemeralTtlSec > 0L
+                    Surface(
+                        shape = CircleShape,
+                        color = if (ephemeralActive) chatAccent.copy(alpha = 0.16f)
+                        else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(
+                            0.8.dp,
+                            if (ephemeralActive) chatAccent.copy(alpha = 0.55f)
+                            else MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable { showEphemeralTimerDialog = true }
+                            .testTag("chat_ephemeral_timer_button")
                     ) {
-                        Icon(Icons.Filled.Info, contentDescription = if (chat.groupChat) "Group info and media" else "Shared media")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Timer,
+                                contentDescription = "Disappearing messages timer",
+                                tint = if (ephemeralActive) chatAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = if (ephemeralActive) "Disappear: ${ephemeralOption.shortLabel}" else "Timer: Off",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = if (ephemeralActive) FontWeight.SemiBold else FontWeight.Medium,
+                                color = if (ephemeralActive) chatAccent else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1
+                            )
+                        }
                     }
                 }
                 AnimatedVisibility(visible = showSearchBar) {
@@ -912,6 +1128,25 @@ fun ChatThreadScreen(
                                     fontWeight = FontWeight.Bold,
                                     maxLines = 1
                                 )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    modifier = Modifier.testTag("recording_e2ee_badge")
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Lock,
+                                        contentDescription = "AES-256-GCM encrypted voice recording",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(3.dp))
+                                    Text(
+                                        text = "E2EE",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
                                 Spacer(modifier = Modifier.weight(1f))
                                 val recFilter = playbackState.voiceFilter
                                 Surface(
@@ -997,13 +1232,29 @@ fun ChatThreadScreen(
                         }
                         OutlinedTextField(
                             value = inputText,
-                            onValueChange = {
-                                inputText = it
-                                onTextChanged(it)
+                            onValueChange = { next ->
+                                if (next.length <= 1400) {
+                                    inputText = next
+                                    onTextChanged(next)
+                                } else {
+                                    val clipped = next.take(1400)
+                                    inputText = clipped
+                                    onTextChanged(clipped)
+                                }
                             },
                             placeholder = {
-                                Text(if (pendingImageBase64 != null) "Add a caption..." else "Message...")
+                                Text(if (pendingImageBase64 != null) "Add a caption..." else "Encrypted message...")
                             },
+                            supportingText = if (inputText.length >= 1200) {
+                                {
+                                    Text(
+                                        text = "${inputText.length}/1400 E2EE limit",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (inputText.length >= 1380) MaterialTheme.colorScheme.error
+                                        else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            } else null,
                             maxLines = 4,
                             shape = RoundedCornerShape(24.dp),
                             colors = OutlinedTextFieldDefaults.colors(
@@ -1026,16 +1277,27 @@ fun ChatThreadScreen(
                                     .size(48.dp)
                                     .clip(CircleShape)
                                     .clickable {
-                                        onSendMessage(
-                                            inputText,
-                                            pendingImageBase64,
-                                            replyTarget?.id,
-                                            replyTarget?.text?.ifBlank { "Photo" }
-                                        )
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        val textSnap = inputText
+                                        val imageSnap = pendingImageBase64
+                                        val replyIdSnap = replyTarget?.id
+                                        val replyPreviewSnap = replyTarget?.text?.ifBlank { "Photo" }
+                                        val fingerprint = "${chat.id}|${textSnap.trim()}|${imageSnap?.hashCode() ?: 0}"
+                                        if (now - lastSendClickMs < 400L && fingerprint == lastSendFingerprint) {
+                                            return@clickable
+                                        }
+                                        lastSendClickMs = now
+                                        lastSendFingerprint = fingerprint
                                         inputText = ""
                                         pendingImageBase64 = null
                                         replyTarget = null
                                         showEmojiDrawer = false
+                                        onSendMessage(
+                                            textSnap,
+                                            imageSnap,
+                                            replyIdSnap,
+                                            replyPreviewSnap
+                                        )
                                     }
                                     .testTag("chat_send_button")
                             ) {
@@ -1212,10 +1474,13 @@ fun ChatThreadScreen(
                                 message = msg,
                                 isMe = msg.senderId == currentUserId,
                                 isGroup = chat.groupChat,
+                                isStarred = currentUserId in msg.starredBy,
+                                nowMs = nowMs,
                                 senderDisplayName = senderDisplayName,
                                 senderAvatarBase64 = senderProfile?.avatarBase64 ?: "",
                                 forceSentOnly = ghostModeEnabled,
                                 isLastOutgoing = msg.id == lastOutgoingMessageId && chatPending.isEmpty(),
+                                isSearchHighlighted = msg.id == highlightedMessageId,
                                 outgoingBubbleColor = customOutgoingBubble,
                                 accentColor = chatAccent,
                                 playbackState = playbackState,
@@ -1352,6 +1617,23 @@ fun ChatThreadScreen(
                     }
                 )
                 if (!msg.deleted) {
+                    val isStarred = currentUserId in msg.starredBy
+                    ListItem(
+                        headlineContent = { Text(if (isStarred) "Unstar message" else "Star message") },
+                        leadingContent = {
+                            Icon(
+                                imageVector = if (isStarred) Icons.Filled.Star else Icons.Filled.StarBorder,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                        },
+                        modifier = Modifier
+                            .clickable {
+                                onToggleStarMessage(msg)
+                                selectedMessageForActions = null
+                            }
+                            .testTag("star_message_action")
+                    )
                     ListItem(
                         headlineContent = { Text("Forward") },
                         leadingContent = { Icon(Icons.AutoMirrored.Filled.Forward, contentDescription = null) },
@@ -1652,6 +1934,152 @@ fun ChatThreadScreen(
             dismissButton = {
                 TextButton(onClick = { oversizedAttachment = null }) {
                     Text("Cancel")
+                }
+            }
+        )
+    }
+
+    if (showE2eeInfoDialog) {
+        val safetyCode = remember(chat.id, currentUserId) {
+            PulseE2eeCrypto.computeChatVerificationCode(context, currentUserId, chat.id)
+        }
+        AlertDialog(
+            onDismissRequest = { showE2eeInfoDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.Lock,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("End-to-End Encrypted") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Messages, reply previews, photos, voice notes, and shared files in this chat are sealed with AES-256-GCM authenticated encryption and per-message HKDF-SHA256 derived keys.",
+                        style = MaterialTheme.typography.bodyMedium
+                    )
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(12.dp)) {
+                            Text(
+                                text = "Verification Safety Number",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.primary,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = safetyCode,
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Cipher: AES-256-GCM • Key Exchange: ECDH P-256 / HKDF-SHA256",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showE2eeInfoDialog = false },
+                    modifier = Modifier.testTag("e2ee_dialog_close_button")
+                ) {
+                    Text("Got it")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = {
+                        showE2eeInfoDialog = false
+                        showEphemeralTimerDialog = true
+                    },
+                    modifier = Modifier.testTag("e2ee_open_ephemeral_button")
+                ) {
+                    Text("Disappearing Timer")
+                }
+            }
+        )
+    }
+
+    if (showEphemeralTimerDialog) {
+        AlertDialog(
+            onDismissRequest = { showEphemeralTimerDialog = false },
+            icon = {
+                Icon(
+                    imageVector = Icons.Filled.Timer,
+                    contentDescription = null,
+                    tint = MaterialTheme.colorScheme.primary
+                )
+            },
+            title = { Text("Disappearing Messages") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "New encrypted text, photos, voice notes, and files sent in this chat will automatically expire and delete after the chosen timer.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(bottom = 8.dp)
+                    )
+                    EphemeralTimerOption.entries.forEach { option ->
+                        val selected = chat.ephemeralTtlSec == option.seconds
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                            else MaterialTheme.colorScheme.surfaceContainer,
+                            border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary)
+                            else null,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable {
+                                    onSetEphemeralTimer(option.seconds)
+                                    showEphemeralTimerDialog = false
+                                }
+                                .testTag("ephemeral_option_${option.seconds}")
+                        ) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = option.displayLabel,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurface
+                                )
+                                if (selected) {
+                                    Text(
+                                        text = "Active",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { showEphemeralTimerDialog = false },
+                    modifier = Modifier.testTag("ephemeral_dialog_close_button")
+                ) {
+                    Text("Close")
                 }
             }
         )
@@ -2092,10 +2520,13 @@ private fun MessageBubble(
     message: ChatMessage,
     isMe: Boolean,
     isGroup: Boolean,
+    isStarred: Boolean = false,
+    nowMs: Long = System.currentTimeMillis(),
     senderDisplayName: String,
     senderAvatarBase64: String,
     forceSentOnly: Boolean,
     isLastOutgoing: Boolean = false,
+    isSearchHighlighted: Boolean = false,
     outgoingBubbleColor: Color? = null,
     accentColor: Color? = null,
     playbackState: VoicePlaybackState,
@@ -2172,7 +2603,11 @@ private fun MessageBubble(
                     bottomEnd = if (isMe) 4.dp else 18.dp
                 ),
                 color = bubbleColor,
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                border = if (isSearchHighlighted) {
+                    BorderStroke(2.dp, resolvedAccent)
+                } else {
+                    BorderStroke(0.5.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                },
                 modifier = Modifier
                     .widthIn(max = 285.dp)
                     .combinedClickable(
@@ -2389,11 +2824,24 @@ private fun MessageBubble(
                                     horizontalArrangement = Arrangement.SpaceBetween,
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = String.format(Locale.getDefault(), "%d:%02d", displaySec / 60, displaySec % 60),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Lock,
+                                            contentDescription = "Encrypted voice note",
+                                            tint = resolvedAccent,
+                                            modifier = Modifier
+                                                .size(11.dp)
+                                                .testTag("voice_e2ee_badge_${message.id}")
+                                        )
+                                        Text(
+                                            text = String.format(Locale.getDefault(), "%d:%02d", displaySec / 60, displaySec % 60),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
                                     Row(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -2492,6 +2940,32 @@ private fun MessageBubble(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
+                        if (message.expiresAtMs > 0L && !message.deleted) {
+                            val remainingSec = PulseE2eeCrypto.remainingEphemeralSeconds(message, nowMs)
+                            Icon(
+                                imageVector = Icons.Filled.Timer,
+                                contentDescription = "Disappearing message",
+                                tint = resolvedAccent,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            Text(
+                                text = EphemeralTimerOption.formatShortDuration(remainingSec),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = resolvedAccent,
+                                fontWeight = FontWeight.SemiBold,
+                                modifier = Modifier.testTag("ephemeral_countdown_${message.id}")
+                            )
+                        }
+                        if (isStarred && !message.deleted) {
+                            Icon(
+                                imageVector = Icons.Filled.Star,
+                                contentDescription = "Starred message",
+                                tint = resolvedAccent,
+                                modifier = Modifier
+                                    .size(12.dp)
+                                    .testTag("starred_badge_${message.id}")
+                            )
+                        }
                         Text(
                             text = formatTimeHHMM(message.createdAt),
                             style = MaterialTheme.typography.labelSmall,

@@ -1,6 +1,9 @@
 package com.example
 
+import android.app.KeyguardManager
+import android.content.Context
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -16,6 +19,10 @@ class MainActivity : FragmentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         enableEdgeToEdge()
         PulseNotificationHelper.ensureChannels(this)
         handleIncomingIntent(intent)
@@ -38,6 +45,12 @@ class MainActivity : FragmentActivity() {
     private fun handleIncomingIntent(intent: Intent?) {
         val callData = PulseNotificationHelper.extractCallIntentData(intent)
         if (callData != null) {
+            if (callData.action == "answer" && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val km = getSystemService(Context.KEYGUARD_SERVICE) as? KeyguardManager
+                if (km?.isKeyguardLocked == true) {
+                    runCatching { km.requestDismissKeyguard(this, null) }
+                }
+            }
             pendingIncomingCall.value = callData
             return
         }

@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Forward
+import androidx.compose.material.icons.automirrored.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Search
@@ -193,11 +194,24 @@ fun ForwardMessageSheet(
                             modifier = Modifier.size(22.dp)
                         )
                         Spacer(modifier = Modifier.width(8.dp))
+                    } else if (message.fileBase64.isNotBlank()) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.InsertDriveFile,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
                     }
                     val previewLabel = when {
                         message.text.isNotBlank() -> message.text
                         message.audioBase64.isNotBlank() || message.audioUrl.isNotBlank() ->
                             "Voice note (${message.audioDurationSec.coerceAtLeast(1L)}s)"
+                        message.fileBase64.isNotBlank() -> when (message.messageType) {
+                            "video" -> "Video: ${message.fileName.ifBlank { "video" }}"
+                            "apk" -> "APK: ${message.fileName.ifBlank { "app.apk" }}"
+                            else -> "File: ${message.fileName.ifBlank { "attachment" }}"
+                        }
                         message.imageBase64.isNotBlank() -> "Photo"
                         else -> "Message"
                     }

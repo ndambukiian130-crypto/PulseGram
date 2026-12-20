@@ -477,3 +477,86 @@ test("Cursor-based ordered message and feed queries enforce participant & discov
   );
 });
 
+test("Disappearing ephemeral timers, disappearing voice/text messages, and starring enforce participant rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const dmId = `dm_${ALICE_UID}_${BOB_UID}_eph`;
+  const now = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).set({
+      isGroup: false,
+      participantIds: [ALICE_UID, BOB_UID],
+      adminIds: [ALICE_UID, BOB_UID],
+      ephemeralTtlSec: 300,
+      lastMessage: "pgenc:v1:sealed",
+      lastMessageStatus: "sent",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Participant Bob can update ephemeralTtlSec cleanly; outsider Charlie or negative TTL fails
+  await assertSucceeds(
+    bobDb.collection("chats").doc(dmId).update({
+      ephemeralTtlSec: 30,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("chats").doc(dmId).update({
+      ephemeralTtlSec: 60,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    aliceDb.collection("chats").doc(dmId).update({
+      ephemeralTtlSec: -5,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Encrypted disappearing voice note message with disappearAfterSec + expiresAtMs
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("msg_eph_voice").set({
+      chatId: dmId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      participantIds: [ALICE_UID, BOB_UID],
+      text: "",
+      audioBase64: "pgenc:v1:AAAA",
+      audioDurationSec: 4,
+      status: "sent",
+      reactions: {},
+      seenBy: {},
+      starredBy: {},
+      disappearAfterSec: 30,
+      expiresAtMs: Date.now() + 30000,
+      deleted: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Participant Bob can star/unstar the message; outsider Charlie cannot
+  await assertSucceeds(
+    bobDb.collection("chats").doc(dmId).collection("messages").doc("msg_eph_voice").update({
+      starredBy: { [BOB_UID]: Date.now() },
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    charlieDb.collection("chats").doc(dmId).collection("messages").doc("msg_eph_voice").update({
+      starredBy: { [CHARLIE_UID]: Date.now() },
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Participant Bob can purge/delete expired ephemeral message
+  await assertSucceeds(
+    bobDb.collection("chats").doc(dmId).collection("messages").doc("msg_eph_voice").delete()
+  );
+});
+
+

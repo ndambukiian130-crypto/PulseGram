@@ -16,7 +16,7 @@ object CursorPaginationMerger {
         older: List<ChatMessage>
     ): List<ChatMessage> {
         if (older.isEmpty()) {
-            return head.sortedWith(MESSAGE_CHRONOLOGICAL_COMPARATOR)
+            return deduplicateCallMessages(head).sortedWith(MESSAGE_CHRONOLOGICAL_COMPARATOR)
         }
         val byId = LinkedHashMap<String, ChatMessage>(older.size + head.size)
         older.forEach { msg ->
@@ -25,7 +25,60 @@ object CursorPaginationMerger {
         head.forEach { msg ->
             if (msg.id.isNotBlank()) byId[msg.id] = msg
         }
-        return byId.values.sortedWith(MESSAGE_CHRONOLOGICAL_COMPARATOR)
+        return deduplicateCallMessages(byId.values.toList()).sortedWith(MESSAGE_CHRONOLOGICAL_COMPARATOR)
+    }
+
+    /**
+     * Ensures at most one rendered call-history entry exists per `callId` in `chats/{chatId}/messages`.
+     * Non-call messages are always preserved; call messages sharing the same `callId` (or deterministic
+     * `callmsg_<callId>` doc ID) collapse to the highest-priority terminal record.
+     */
+    fun deduplicateCallMessages(messages: List<ChatMessage>): List<ChatMessage> {
+        if (messages.size <= 1) return messages
+        val byCallKey = LinkedHashMap<String, ChatMessage>(messages.size)
+        messages.forEach { msg ->
+            val dedupeKey = callDedupeKey(msg)
+            if (dedupeKey == null) {
+                val msgKey = msg.id.ifBlank { "anon_${System.identityHashCode(msg)}" }
+                byCallKey[msgKey] = msg
+            } else {
+                val existing = byCallKey[dedupeKey]
+                if (existing == null || shouldPreferCallMessage(candidate = msg, current = existing)) {
+                    byCallKey[dedupeKey] = msg
+                }
+            }
+        }
+        return byCallKey.values.toList()
+    }
+
+    private fun callDedupeKey(msg: ChatMessage): String? {
+        if (msg.messageType != "call") return null
+        val explicitCallId = msg.callId.trim().removePrefix("callmsg_")
+        if (explicitCallId.isNotEmpty()) return "call:$explicitCallId"
+        if (msg.id.startsWith("callmsg_") && msg.id.length > "callmsg_".length) {
+            return "call:${msg.id.removePrefix("callmsg_")}"
+        }
+        return null
+    }
+
+    private fun shouldPreferCallMessage(candidate: ChatMessage, current: ChatMessage): Boolean {
+        val candRank = terminalCallStatusRank(candidate.callStatus)
+        val currRank = terminalCallStatusRank(current.callStatus)
+        if (candRank != currRank) return candRank > currRank
+        val candDeterministic = candidate.id.startsWith("callmsg_")
+        val currDeterministic = current.id.startsWith("callmsg_")
+        if (candDeterministic != currDeterministic) return candDeterministic
+        val candTime = candidate.updatedAt?.toDate()?.time ?: candidate.createdAt?.toDate()?.time ?: 0L
+        val currTime = current.updatedAt?.toDate()?.time ?: current.createdAt?.toDate()?.time ?: 0L
+        return candTime >= currTime
+    }
+
+    private fun terminalCallStatusRank(status: String): Int = when (status.trim().lowercase()) {
+        "ended" -> 4
+        "declined" -> 3
+        "missed" -> 2
+        "failed" -> 1
+        else -> 0
     }
 
     fun preserveEvictedHeadMessages(

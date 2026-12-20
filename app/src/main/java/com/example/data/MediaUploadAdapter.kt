@@ -11,8 +11,9 @@ import java.io.File
  * The default [FirestoreInlineMediaAdapter] enforces strict client-side raw + Base64 byte budgets
  * derived from [MediaBudget] so voice notes store cleanly inside Cloud Firestore strictly below
  * the 350 KB document safety limit without needing Cloud Storage or Blaze Cloud Functions.
- * Swap in a custom HTTP/S3/R2 uploader implementing [MediaUploadAdapter] to store external URLs
- * (`audioUrl`) with zero changes to chat or repository logic.
+ * When a [chatId] is supplied, raw voice audio bytes are encrypted immediately into an AES-256-GCM
+ * (`pgenc:v1:`) envelope before leaving the upload adapter, and temporary plaintext files are
+ * scrubbed.
  */
 data class UploadedAudioPayload(
     val audioBase64: String = "",
@@ -21,7 +22,11 @@ data class UploadedAudioPayload(
 )
 
 interface MediaUploadAdapter {
-    suspend fun prepareVoiceNote(audioFile: File, durationSec: Long): Result<UploadedAudioPayload>
+    suspend fun prepareVoiceNote(
+        audioFile: File,
+        durationSec: Long,
+        chatId: String? = null
+    ): Result<UploadedAudioPayload>
 }
 
 class FirestoreInlineMediaAdapter(
@@ -31,7 +36,8 @@ class FirestoreInlineMediaAdapter(
 
     override suspend fun prepareVoiceNote(
         audioFile: File,
-        durationSec: Long
+        durationSec: Long,
+        chatId: String?
     ): Result<UploadedAudioPayload> = withContext(Dispatchers.IO) {
         try {
             if (!audioFile.exists() || audioFile.length() <= 0L) {
@@ -45,8 +51,18 @@ class FirestoreInlineMediaAdapter(
                     )
                 )
             }
-            val encoded = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
-            if (encoded.length > maxBase64Chars) {
+            val cleanChatId = chatId?.trim().orEmpty()
+            val encoded = if (cleanChatId.isNotEmpty()) {
+                PulseE2eeCrypto.encryptAudioBytes(cleanChatId, rawBytes)
+            } else {
+                Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+            }
+            val allowedChars = if (cleanChatId.isNotEmpty()) {
+                maxBase64Chars + 128
+            } else {
+                maxBase64Chars
+            }
+            if (encoded.length > allowedChars) {
                 return@withContext Result.failure(
                     IllegalStateException(
                         "Encoded voice note (${encoded.length / 1024}KB) exceeds the ${maxBase64Chars / 1024}KB safety budget."

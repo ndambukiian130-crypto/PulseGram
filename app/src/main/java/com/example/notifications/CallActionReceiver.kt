@@ -33,25 +33,31 @@ class CallActionReceiver : BroadcastReceiver() {
                 PulseNotificationHelper.activeCallId = null
             }
 
-            // Use goAsync() so Android doesn't kill the receiver before Firestore updates.
+            // Use goAsync() + transaction so Android doesn't kill the receiver and stale taps never overwrite terminal status.
             val pendingResult = goAsync()
             try {
                 val dbId = context.getString(R.string.firestore_database_id)
-                FirebaseFirestore.getInstance(dbId)
-                    .collection("calls")
-                    .document(callId)
-                    .update(
-                        mapOf(
-                            "status" to "declined",
-                            "updatedAt" to FieldValue.serverTimestamp()
+                val db = FirebaseFirestore.getInstance(dbId)
+                val callRef = db.collection("calls").document(callId)
+                db.runTransaction { tx ->
+                    val snap = tx.get(callRef)
+                    val currentStatus = snap.getString("status").orEmpty()
+                    if (snap.exists() && currentStatus == "ringing") {
+                        tx.update(
+                            callRef,
+                            mapOf(
+                                "status" to "declined",
+                                "updatedAt" to FieldValue.serverTimestamp()
+                            )
                         )
-                    )
-                    .addOnCompleteListener { task ->
-                        if (!task.isSuccessful) {
-                            Log.w("CallActionReceiver", "Failed to update declined call status", task.exception)
-                        }
-                        pendingResult.finish()
                     }
+                    null
+                }.addOnCompleteListener { task ->
+                    if (!task.isSuccessful) {
+                        Log.w("CallActionReceiver", "Failed to update declined call status", task.exception)
+                    }
+                    pendingResult.finish()
+                }
             } catch (e: Exception) {
                 Log.w("CallActionReceiver", "Failed to update declined call status in Firestore", e)
                 pendingResult.finish()

@@ -140,6 +140,7 @@ class PulseGramRepository(
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(ChatThread::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .map { PulseE2eeCrypto.decryptChatThread(it) }
                         .sortedByDescending { it.lastMessageAt ?: it.updatedAt ?: it.createdAt }
                 }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
@@ -161,10 +162,15 @@ class PulseGramRepository(
                 .limit(safeLimit)
                 .snapshots()
                 .map { snap ->
+                    val nowMs = System.currentTimeMillis()
                     val items = snap.toObjects(
                         ChatMessage::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    )
+                        .distinctBy { it.id }
+                        .map { PulseE2eeCrypto.decryptChatMessage(chatId, it) }
+                        .filterNot { PulseE2eeCrypto.isMessageExpired(it, nowMs) }
+                        .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
                     CursorPage(
                         items = items,
                         lastCursor = snap.documents.lastOrNull(),
@@ -193,10 +199,15 @@ class PulseGramRepository(
                 .limit(safeLimit)
                 .get()
                 .await()
+            val nowMs = System.currentTimeMillis()
             val items = snap.toObjects(
                 ChatMessage::class.java,
                 DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            ).sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+            )
+                .distinctBy { it.id }
+                .map { PulseE2eeCrypto.decryptChatMessage(chatId, it) }
+                .filterNot { PulseE2eeCrypto.isMessageExpired(it, nowMs) }
+                .sortedBy { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
             Result.success(
                 CursorPage(
                     items = items,
@@ -216,7 +227,7 @@ class PulseGramRepository(
     suspend fun fetchRecentMessagesForChat(
         userId: String,
         chatId: String,
-        perChatLimit: Long = 25L
+        perChatLimit: Long = 30L
     ): List<ChatMessage> {
         val uid = requireUserId()
         check(uid == userId)
@@ -225,7 +236,10 @@ class PulseGramRepository(
             .limit(perChatLimit.coerceIn(10L, 60L))
             .get()
             .await()
+        val nowMs = System.currentTimeMillis()
         return snap.toObjects(ChatMessage::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            .map { PulseE2eeCrypto.decryptChatMessage(chatId, it) }
+            .filterNot { PulseE2eeCrypto.isMessageExpired(it, nowMs) }
             .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
     }
 
@@ -1237,6 +1251,12 @@ class PulseGramRepository(
                 mediaFields = listOf(cleanGroupAvatar),
                 textFields = listOf(cleanGroupName)
             )
+            val initialLastMessage = PulseE2eeCrypto.encryptText(
+                chatId = chatId,
+                plaintext = "${myProfile.displayName.ifBlank { "Admin" }} created \"$cleanGroupName\"",
+                field = PulseE2eeCrypto.FIELD_PREVIEW,
+                maxEncodedChars = 500
+            )
             val payload = mapOf(
                 "isGroup" to true,
                 "groupName" to cleanGroupName,
@@ -1247,7 +1267,7 @@ class PulseGramRepository(
                 "participantHandles" to handlesMap,
                 "typingUids" to emptyList<String>(),
                 "unreadBy" to unreadMap,
-                "lastMessage" to "${myProfile.displayName.ifBlank { "Admin" }} created \"$cleanGroupName\"",
+                "lastMessage" to initialLastMessage,
                 "lastMessageSenderId" to uid,
                 "lastMessageStatus" to "sent",
                 "lastMessageAt" to FieldValue.serverTimestamp(),
@@ -1516,6 +1536,28 @@ class PulseGramRepository(
         }
     }
 
+    suspend fun updateChatEphemeralTimer(chatId: String, ttlSec: Long): Result<Unit> {
+        var docPath = "chats/$chatId"
+        return try {
+            requireUserId()
+            val safeTtl = ttlSec.coerceIn(0L, 2_592_000L)
+            val chatRef = db.collection("chats").document(chatId)
+            docPath = chatRef.path
+            chatRef.update(
+                mapOf(
+                    "ephemeralTtlSec" to safeTtl,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun sendMessage(
         chat: ChatThread,
         myProfile: PublicProfile,
@@ -1532,21 +1574,53 @@ class PulseGramRepository(
         replyToId: String? = null,
         replyPreview: String? = null,
         statusReplyRef: String? = null,
-        forwarded: Boolean = false
+        forwarded: Boolean = false,
+        disappearAfterSec: Long? = null,
+        clientMessageId: String? = null
     ): Result<String> {
         var docPath = "chats/${chat.id}/messages"
         return try {
             val uid = requireUserId()
-            val trimmed = text.trim().take(2000)
+            val trimmed = text.trim()
             val hasAudio = !audioBase64.isNullOrBlank() || !audioUrl.isNullOrBlank()
             val hasFile = !fileBase64.isNullOrBlank()
             require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio || hasFile) {
                 "Cannot send empty message"
             }
+
+            val encryptedText = if (trimmed.isNotEmpty()) {
+                PulseE2eeCrypto.encryptText(
+                    chatId = chat.id,
+                    plaintext = trimmed,
+                    field = PulseE2eeCrypto.FIELD_TEXT,
+                    maxEncodedChars = 2000
+                )
+            } else {
+                ""
+            }
+            val encryptedReplyPreview = replyPreview?.takeIf { it.isNotBlank() }?.let {
+                PulseE2eeCrypto.encryptText(
+                    chatId = chat.id,
+                    plaintext = it,
+                    field = PulseE2eeCrypto.FIELD_REPLY,
+                    maxEncodedChars = 240
+                )
+            }
+            val encryptedImage = imageBase64?.takeIf { it.isNotBlank() }?.let {
+                PulseE2eeCrypto.encryptMediaBase64(chat.id, it, PulseE2eeCrypto.FIELD_IMAGE)
+            }
+            val encryptedAudio = audioBase64?.takeIf { it.isNotBlank() }?.let {
+                if (PulseE2eeCrypto.isEncryptedPayload(it)) it
+                else PulseE2eeCrypto.encryptMediaBase64(chat.id, it, PulseE2eeCrypto.FIELD_AUDIO)
+            }
+            val encryptedFile = fileBase64?.takeIf { it.isNotBlank() }?.let {
+                PulseE2eeCrypto.encryptMediaBase64(chat.id, it, PulseE2eeCrypto.FIELD_FILE)
+            }
+
             MediaBudget.assertWithinDocumentSafetyLimit(
-                label = "Message attachment",
-                mediaFields = listOf(imageBase64, audioBase64, fileBase64),
-                textFields = listOf(trimmed, replyPreview, statusReplyRef, audioUrl, fileName, fileMimeType)
+                label = "Encrypted message attachment",
+                mediaFields = listOf(encryptedImage, encryptedAudio, encryptedFile),
+                textFields = listOf(encryptedText, encryptedReplyPreview, statusReplyRef, audioUrl, fileName, fileMimeType)
             )
 
             val chatRef = db.collection("chats").document(chat.id)
@@ -1559,7 +1633,7 @@ class PulseGramRepository(
 
             // Confirm parent chats/{chatId} doc with participantIds is committed BEFORE writing message
             val parentSnap = chatRef.get().await()
-            if (!parentSnap.exists()) {
+            val parentEphemeralTtl = if (!parentSnap.exists()) {
                 val initialNames = chat.participantNames.toMutableMap().apply {
                     putIfAbsent(uid, myProfile.displayName.ifBlank { "User" }.take(80))
                 }
@@ -1567,6 +1641,7 @@ class PulseGramRepository(
                     putIfAbsent(uid, myProfile.username.ifBlank { "user" }.take(40))
                 }
                 val initialUnread = safeParticipants.associateWith { 0L }
+                val initialTtl = chat.ephemeralTtlSec.coerceIn(0L, 2_592_000L)
                 chatRef.set(
                     mapOf(
                         "isGroup" to chat.groupChat,
@@ -1581,13 +1656,27 @@ class PulseGramRepository(
                         "lastMessage" to "",
                         "lastMessageSenderId" to "",
                         "lastMessageStatus" to "sent",
+                        "ephemeralTtlSec" to initialTtl,
                         "createdAt" to FieldValue.serverTimestamp(),
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 ).await()
+                initialTtl
+            } else {
+                (parentSnap.get("ephemeralTtlSec") as? Number)?.toLong()?.coerceIn(0L, 2_592_000L)
+                    ?: chat.ephemeralTtlSec.coerceIn(0L, 2_592_000L)
             }
 
-            val msgId = newDocId("msg")
+            val effectiveTtl = (disappearAfterSec ?: parentEphemeralTtl).coerceIn(0L, 2_592_000L)
+            val expiresAtMs = if (effectiveTtl > 0L) {
+                System.currentTimeMillis() + effectiveTtl * 1000L
+            } else {
+                0L
+            }
+
+            val cleanClientId = clientMessageId?.trim()
+                ?.takeIf { it.length in 1..128 && it.matches(Regex("^[a-zA-Z0-9_\\-]+$")) }
+            val msgId = cleanClientId ?: newDocId("msg")
             val msgRef = chatRef.collection("messages").document(msgId)
             docPath = msgRef.path
 
@@ -1597,30 +1686,33 @@ class PulseGramRepository(
                 "senderId" to uid,
                 "senderName" to senderName,
                 "participantIds" to safeParticipants,
-                "text" to trimmed,
-                "imageBase64" to imageBase64?.takeIf { it.isNotBlank() },
-                "audioBase64" to audioBase64?.takeIf { it.isNotBlank() },
+                "text" to encryptedText,
+                "imageBase64" to encryptedImage?.takeIf { it.isNotBlank() },
+                "audioBase64" to encryptedAudio?.takeIf { it.isNotBlank() },
                 "audioUrl" to audioUrl?.takeIf { it.isNotBlank() }?.take(500),
                 "audioDurationSec" to if (hasAudio) (audioDurationSec ?: 1L).coerceIn(0L, 180L) else null,
-                "fileBase64" to fileBase64?.takeIf { it.isNotBlank() },
+                "fileBase64" to encryptedFile?.takeIf { it.isNotBlank() },
                 "fileName" to fileName?.takeIf { it.isNotBlank() }?.take(160),
                 "fileMimeType" to fileMimeType?.takeIf { it.isNotBlank() }?.take(100),
                 "fileSize" to if (hasFile) fileSize else null,
                 "messageType" to if (messageType != "text") messageType else null,
                 "replyToId" to replyToId?.takeIf { it.isNotBlank() }?.take(128),
-                "replyPreview" to replyPreview?.takeIf { it.isNotBlank() }?.take(240),
+                "replyPreview" to encryptedReplyPreview?.takeIf { it.isNotBlank() },
                 "statusReplyRef" to statusReplyRef?.takeIf { it.isNotBlank() }?.take(140),
                 "status" to "sent",
                 "reactions" to emptyMap<String, String>(),
                 "seenBy" to emptyMap<String, Long>(),
+                "starredBy" to emptyMap<String, Long>(),
                 "forwarded" to if (forwarded) true else null,
+                "disappearAfterSec" to if (effectiveTtl > 0L) effectiveTtl else null,
+                "expiresAtMs" to if (expiresAtMs > 0L) expiresAtMs else null,
                 "deleted" to false,
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             ).filterValues { it != null } as Map<String, Any>
 
-            val preview = when {
-                trimmed.isNotEmpty() -> trimmed.take(500)
+            val rawPreviewPlain = when {
+                trimmed.isNotEmpty() -> trimmed
                 hasAudio -> "Voice note (${(audioDurationSec ?: 1L)}s)"
                 !imageBase64.isNullOrBlank() -> "Photo"
                 hasFile -> when (messageType) {
@@ -1630,6 +1722,13 @@ class PulseGramRepository(
                 }
                 else -> "Message"
             }
+            val previewPlain = if (effectiveTtl > 0L) "⏳ $rawPreviewPlain" else rawPreviewPlain
+            val encryptedPreview = PulseE2eeCrypto.encryptText(
+                chatId = chat.id,
+                plaintext = previewPlain,
+                field = PulseE2eeCrypto.FIELD_PREVIEW,
+                maxEncodedChars = 500
+            )
 
             val updatedUnread = safeParticipants.associateWith { participantId ->
                 if (participantId == uid) 0L else (chat.unreadBy[participantId] ?: 0L) + 1L
@@ -1638,17 +1737,23 @@ class PulseGramRepository(
 
             // Commit message after parent doc is guaranteed present, then update chat preview metadata
             msgRef.set(msgPayload).await()
-            chatRef.update(
-                mapOf(
-                    "lastMessage" to preview,
-                    "lastMessageSenderId" to uid,
-                    "lastMessageStatus" to "sent",
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "unreadBy" to updatedUnread,
-                    "typingUids" to nextTyping,
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            try {
+                chatRef.update(
+                    mapOf(
+                        "lastMessage" to encryptedPreview,
+                        "lastMessageSenderId" to uid,
+                        "lastMessageStatus" to "sent",
+                        "lastMessageAt" to FieldValue.serverTimestamp(),
+                        "unreadBy" to updatedUnread,
+                        "typingUids" to nextTyping,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Exception) {
+                // Message document already persisted; do not mark optimistic bubble as failed on preview update hiccup
+            }
             Result.success(msgId)
         } catch (e: CancellationException) {
             throw e
@@ -1686,6 +1791,61 @@ class PulseGramRepository(
         }
     }
 
+    suspend fun toggleStarMessage(chatId: String, message: ChatMessage): Result<Boolean> {
+        var docPath = "chats/$chatId/messages/${message.id}"
+        return try {
+            val uid = requireUserId()
+            val msgRef = db.collection("chats").document(chatId)
+                .collection("messages").document(message.id)
+            docPath = msgRef.path
+            val updatedStarred = message.starredBy.toMutableMap()
+            val nowStarred = if (uid in updatedStarred) {
+                updatedStarred.remove(uid)
+                false
+            } else {
+                updatedStarred[uid] = System.currentTimeMillis()
+                true
+            }
+            msgRef.update(
+                mapOf(
+                    "starredBy" to updatedStarred,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(nowStarred)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun purgeExpiredMessages(chatId: String, expiredMessageIds: List<String>): Result<Int> {
+        val cleanIds = expiredMessageIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (cleanIds.isEmpty()) return Result.success(0)
+        val docPath = "chats/$chatId/messages"
+        return try {
+            requireUserId()
+            val msgsRef = db.collection("chats").document(chatId).collection("messages")
+            var deletedCount = 0
+            cleanIds.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { id ->
+                    batch.delete(msgsRef.document(id))
+                }
+                batch.commit().await()
+                deletedCount += chunk.size
+            }
+            Result.success(deletedCount)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun deleteMessage(chatId: String, messageId: String): Result<Unit> {
         var docPath = "chats/$chatId/messages/$messageId"
         return try {
@@ -1696,11 +1856,20 @@ class PulseGramRepository(
             msgRef.update(
                 mapOf(
                     "deleted" to true,
-                    "text" to "This message was unsent",
+                    "text" to PulseE2eeCrypto.encryptText(
+                        chatId = chatId,
+                        plaintext = "This message was unsent",
+                        field = PulseE2eeCrypto.FIELD_TEXT,
+                        maxEncodedChars = 2000
+                    ),
                     "imageBase64" to "",
                     "audioBase64" to "",
                     "audioUrl" to "",
                     "audioDurationSec" to 0L,
+                    "fileBase64" to "",
+                    "fileName" to "",
+                    "fileMimeType" to "",
+                    "fileSize" to 0L,
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             ).await()
@@ -2188,8 +2357,13 @@ class PulseGramRepository(
                 .limit(60)
                 .snapshots()
                 .map { snap ->
+                    val fallbackNow = System.currentTimeMillis()
                     snap.toObjects(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
-                        .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
+                        .sortedByDescending {
+                            it.createdAt?.toDate()?.time
+                                ?: it.updatedAt?.toDate()?.time
+                                ?: fallbackNow
+                        }
                 }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
@@ -2254,14 +2428,29 @@ class PulseGramRepository(
             requireUserId()
             val ref = db.collection("calls").document(callId)
             docPath = ref.path
-            ref.update(
-                mapOf(
-                    "answerSdp" to answerSdp.take(24000),
-                    "status" to "connecting",
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val finalStatus = db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) return@runTransaction "ended"
+                val current = snap.getString("status").orEmpty()
+                if (current in setOf("missed", "declined", "ended", "failed")) {
+                    return@runTransaction current
+                }
+                val nextStatus = if (current == "connected") "connected" else "connecting"
+                tx.update(
+                    ref,
+                    mapOf(
+                        "answerSdp" to answerSdp.take(24000),
+                        "status" to nextStatus,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
-            Result.success(Unit)
+                nextStatus
+            }.await()
+            if (finalStatus in setOf("missed", "declined", "ended", "failed")) {
+                Result.failure(IllegalStateException("Call already $finalStatus"))
+            } else {
+                Result.success(Unit)
+            }
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2270,19 +2459,36 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun updateCallStatus(callId: String, status: String): Result<Unit> {
+    suspend fun updateCallStatus(callId: String, status: String): Result<String> {
         var docPath = "calls/$callId"
         return try {
             requireUserId()
             val ref = db.collection("calls").document(callId)
             docPath = ref.path
-            ref.update(
-                mapOf(
-                    "status" to status,
-                    "updatedAt" to FieldValue.serverTimestamp()
+            val terminalStatuses = setOf("missed", "declined", "ended", "failed")
+            val authoritativeStatus = db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) return@runTransaction status
+                val current = snap.getString("status").orEmpty()
+                if (current in terminalStatuses) {
+                    return@runTransaction current
+                }
+                if (status in setOf("missed", "declined") && current != "ringing") {
+                    return@runTransaction current
+                }
+                if (status == current || (status == "connecting" && current == "connected")) {
+                    return@runTransaction current
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "status" to status,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
                 )
-            ).await()
-            Result.success(Unit)
+                status
+            }.await()
+            Result.success(authoritativeStatus)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2436,6 +2642,10 @@ class PulseGramRepository(
             if (peer.userId.isBlank() || peer.userId == uid) {
                 return Result.success("")
             }
+            val safeCallId = callId.replace(Regex("[^a-zA-Z0-9_\\-]"), "").take(100)
+            if (safeCallId.isBlank()) {
+                return Result.success("")
+            }
             val safeCallType = if (callType == "video") "video" else "voice"
             val safeCallStatus = when (callStatus) {
                 "missed", "declined", "failed", "ended" -> callStatus
@@ -2443,24 +2653,9 @@ class PulseGramRepository(
             }
             val chatId = openOrCreateDirectChat(myProfile, peer).getOrThrow()
             val chatRef = db.collection("chats").document(chatId)
-            val safeCallId = callId.replace(Regex("[^a-zA-Z0-9_\\-]"), "").take(100)
             val msgId = "callmsg_$safeCallId"
             val msgRef = chatRef.collection("messages").document(msgId)
             docPath = msgRef.path
-
-            val existingMsg = msgRef.get().await()
-            if (existingMsg.exists()) {
-                return Result.success(msgId)
-            }
-
-            val chatSnap = chatRef.get().await()
-            val chat = chatSnap.toObject(ChatThread::class.java)?.copy(id = chatId)
-            val safeParticipants = (chat?.participantIds.orEmpty() + listOf(uid, peer.userId))
-                .map { it.trim() }
-                .filter { it.isNotBlank() }
-                .distinct()
-                .sorted()
-                .take(50)
 
             val label = when (safeCallStatus) {
                 "missed" -> if (safeCallType == "video") "Missed video call" else "Missed voice call"
@@ -2469,44 +2664,78 @@ class PulseGramRepository(
                 else -> if (safeCallType == "video") "Video call" else "Voice call"
             }
             val senderName = myProfile.displayName.ifBlank { "Pulse User" }.take(80)
-            msgRef.set(
-                mapOf(
-                    "chatId" to chatId,
-                    "senderId" to uid,
-                    "senderName" to senderName,
-                    "participantIds" to safeParticipants,
-                    "text" to label,
-                    "status" to "sent",
-                    "reactions" to emptyMap<String, String>(),
-                    "seenBy" to emptyMap<String, Long>(),
-                    "messageType" to "call",
-                    "callType" to safeCallType,
-                    "callStatus" to safeCallStatus,
-                    "callId" to safeCallId,
-                    "deleted" to false,
-                    "createdAt" to FieldValue.serverTimestamp(),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
 
-            val currentUnread = chat?.unreadBy.orEmpty()
-            val updatedUnread = safeParticipants.associateWith { participantId ->
-                if (participantId == uid) {
-                    currentUnread[participantId] ?: 0L
-                } else {
-                    (currentUnread[participantId] ?: 0L) + if (safeCallStatus == "missed") 1L else 0L
+            // Atomic server-side transaction prevents both caller and callee from writing
+            // duplicate rows or overwriting an already-logged call record.
+            db.runTransaction { tx ->
+                val existingMsg = tx.get(msgRef)
+                if (existingMsg.exists()) {
+                    return@runTransaction false
                 }
-            }
-            chatRef.update(
-                mapOf(
-                    "lastMessage" to label,
-                    "lastMessageSenderId" to uid,
-                    "lastMessageStatus" to "sent",
-                    "lastMessageAt" to FieldValue.serverTimestamp(),
-                    "unreadBy" to updatedUnread,
-                    "updatedAt" to FieldValue.serverTimestamp()
+                val chatSnap = tx.get(chatRef)
+                val chat = chatSnap.toObject(ChatThread::class.java)?.copy(id = chatId)
+                val safeParticipants = (chat?.participantIds.orEmpty() + listOf(uid, peer.userId))
+                    .map { it.trim() }
+                    .filter { it.isNotBlank() }
+                    .distinct()
+                    .sorted()
+                    .take(50)
+
+                val encryptedCallText = PulseE2eeCrypto.encryptText(
+                    chatId = chatId,
+                    plaintext = label,
+                    field = PulseE2eeCrypto.FIELD_TEXT,
+                    maxEncodedChars = 2000
                 )
-            ).await()
+                val encryptedCallPreview = PulseE2eeCrypto.encryptText(
+                    chatId = chatId,
+                    plaintext = label,
+                    field = PulseE2eeCrypto.FIELD_PREVIEW,
+                    maxEncodedChars = 500
+                )
+                tx.set(
+                    msgRef,
+                    mapOf(
+                        "chatId" to chatId,
+                        "senderId" to uid,
+                        "senderName" to senderName,
+                        "participantIds" to safeParticipants,
+                        "text" to encryptedCallText,
+                        "status" to "sent",
+                        "reactions" to emptyMap<String, String>(),
+                        "seenBy" to emptyMap<String, Long>(),
+                        "messageType" to "call",
+                        "callType" to safeCallType,
+                        "callStatus" to safeCallStatus,
+                        "callId" to safeCallId,
+                        "deleted" to false,
+                        "createdAt" to FieldValue.serverTimestamp(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+
+                val currentUnread = chat?.unreadBy.orEmpty()
+                val updatedUnread = safeParticipants.associateWith { participantId ->
+                    if (participantId == uid) {
+                        currentUnread[participantId] ?: 0L
+                    } else {
+                        (currentUnread[participantId] ?: 0L) + if (safeCallStatus == "missed") 1L else 0L
+                    }
+                }
+                tx.update(
+                    chatRef,
+                    mapOf(
+                        "lastMessage" to encryptedCallPreview,
+                        "lastMessageSenderId" to uid,
+                        "lastMessageStatus" to "sent",
+                        "lastMessageAt" to FieldValue.serverTimestamp(),
+                        "unreadBy" to updatedUnread,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+                true
+            }.await()
+
             Result.success(msgId)
         } catch (e: CancellationException) {
             throw e

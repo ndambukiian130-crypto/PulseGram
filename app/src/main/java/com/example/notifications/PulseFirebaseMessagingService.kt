@@ -21,6 +21,7 @@ import android.os.VibratorManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import com.example.MainActivity
@@ -45,12 +46,15 @@ object PulseNotificationHelper {
 
     const val EXTRA_CHAT_ID = "extra_chat_id"
     const val EXTRA_SENDER_NAME = "extra_sender_name"
+    const val EXTRA_NOTIFICATION_ID = "extra_notification_id"
     const val EXTRA_CALL_ACTION = "extra_call_action"
     const val EXTRA_CALL_ID = "extra_call_id"
     const val EXTRA_CALL_TYPE = "extra_call_type"
     const val EXTRA_CALLER_NAME = "extra_caller_name"
     const val ACTION_DECLINE_CALL = "com.example.notifications.ACTION_DECLINE_CALL"
     const val ACTION_STOP_RINGING = "com.example.notifications.ACTION_STOP_RINGING"
+    const val ACTION_INLINE_REPLY = "com.example.notifications.ACTION_INLINE_REPLY"
+    const val KEY_INLINE_REPLY_TEXT = "key_inline_reply_text"
     private const val FCM_PREFS = "pulsegram_fcm_prefs"
     private const val KEY_PENDING_TOKEN = "pending_fcm_token"
 
@@ -89,7 +93,25 @@ object PulseNotificationHelper {
     var activeForegroundChatId: String? = null
 
     @Volatile
+    var isAppInForeground: Boolean = false
+
+    @Volatile
     var activeCallId: String? = null
+
+    fun shouldSuppressChatNotification(chatId: String): Boolean {
+        val cleanChatId = chatId.trim()
+        if (cleanChatId.isEmpty() || cleanChatId.startsWith("post_") || cleanChatId.startsWith("social_")) {
+            return false
+        }
+        return isAppInForeground && activeForegroundChatId == cleanChatId
+    }
+
+    fun cancelChatNotification(context: Context, chatId: String) {
+        val cleanChatId = chatId.trim()
+        if (cleanChatId.isEmpty()) return
+        val notificationId = cleanChatId.hashCode() and 0x7FFFFFFF
+        runCatching { NotificationManagerCompat.from(context).cancel(notificationId) }
+    }
 
     private var activeMediaPlayer: MediaPlayer? = null
     private var activeRingtone: Ringtone? = null
@@ -515,6 +537,14 @@ object PulseNotificationHelper {
         }
 
         val cleanChatId = chatId.trim()
+        val isDirectChatNotification = resolvedChannel == CHANNEL_MESSAGES &&
+            cleanChatId.isNotEmpty() &&
+            !cleanChatId.startsWith("post_") &&
+            !cleanChatId.startsWith("social_")
+        if (isDirectChatNotification && shouldSuppressChatNotification(cleanChatId)) {
+            return
+        }
+
         val intent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
             if (cleanChatId.isNotEmpty() && !cleanChatId.startsWith("post_") && !cleanChatId.startsWith("social_")) {
@@ -550,7 +580,7 @@ object PulseNotificationHelper {
             else -> AudioManager.STREAM_NOTIFICATION
         }
 
-        val notification = NotificationCompat.Builder(context, resolvedChannel)
+        val builder = NotificationCompat.Builder(context, resolvedChannel)
             .setSmallIcon(R.drawable.ic_stat_pulsegram)
             .setColor(ContextCompat.getColor(context, R.color.pulse_notification_accent))
             .setContentTitle(title.ifBlank { "PulseGram" })
@@ -565,8 +595,43 @@ object PulseNotificationHelper {
             }
             .setVibrate(vibration)
             .setAutoCancel(true)
+            .setGroup(if (isDirectChatNotification) "pulse_chat_$cleanChatId" else "pulse_social")
             .setContentIntent(pendingIntent)
-            .build()
+
+        if (isDirectChatNotification) {
+            val replyIntent = Intent(context, NotificationReplyReceiver::class.java).apply {
+                action = ACTION_INLINE_REPLY
+                putExtra(EXTRA_CHAT_ID, cleanChatId)
+                putExtra(EXTRA_SENDER_NAME, title.take(80))
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            }
+            val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_MUTABLE
+            } else {
+                PendingIntent.FLAG_UPDATE_CURRENT
+            }
+            val replyPendingIntent = PendingIntent.getBroadcast(
+                context,
+                (cleanChatId + "_reply").hashCode() and 0x7FFFFFFF,
+                replyIntent,
+                replyFlags
+            )
+            val remoteInput = RemoteInput.Builder(KEY_INLINE_REPLY_TEXT)
+                .setLabel("Reply to ${title.ifBlank { "message" }.take(28)}...")
+                .build()
+            val replyAction = NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_send,
+                "Reply",
+                replyPendingIntent
+            )
+                .addRemoteInput(remoteInput)
+                .setAllowGeneratedReplies(true)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
+                .build()
+            builder.addAction(replyAction)
+        }
+
+        val notification = builder.build()
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, notification)
@@ -687,7 +752,10 @@ object PulseNotificationHelper {
 
         // 1. Full-screen intent for locked screen / heads-up banner
         val fullScreenIntent = Intent(context, MainActivity::class.java).apply {
-            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION
             putExtra(EXTRA_CALL_ACTION, "incoming")
             putExtra(EXTRA_CALL_ID, cleanCallId)
             putExtra(EXTRA_CALL_TYPE, callTypeStr)
@@ -766,6 +834,9 @@ object PulseNotificationHelper {
                 }
             }
             .setVibrate(callVibration)
+            .setGroup("pulse_call_$cleanCallId")
+            .setGroupAlertBehavior(NotificationCompat.GROUP_ALERT_ALL)
+            .setSortKey("0")
             .setFullScreenIntent(fullScreenPending, true)
             .setContentIntent(fullScreenPending)
             .setDeleteIntent(deletePending)
@@ -881,7 +952,7 @@ class PulseFirebaseMessagingService : FirebaseMessagingService() {
                 ?: data["chat_id"]?.takeIf { it.isNotBlank() }
                 ?: ""
 
-            if (chatId.isNotEmpty() && PulseNotificationHelper.activeForegroundChatId == chatId) {
+            if (PulseNotificationHelper.shouldSuppressChatNotification(chatId)) {
                 // User is actively viewing this conversation in the foreground.
                 return
             }

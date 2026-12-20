@@ -95,6 +95,30 @@ data class FollowEdge(
     @ServerTimestamp val createdAt: Timestamp? = null
 )
 
+enum class EphemeralTimerOption(val seconds: Long, val shortLabel: String, val displayLabel: String) {
+    OFF(0L, "Off", "Off"),
+    SECONDS_30(30L, "30s", "30 seconds"),
+    MINUTES_5(300L, "5m", "5 minutes"),
+    HOUR_1(3600L, "1h", "1 hour"),
+    HOURS_24(86400L, "24h", "24 hours"),
+    DAYS_7(604800L, "7d", "7 days");
+
+    companion object {
+        fun fromSeconds(seconds: Long): EphemeralTimerOption =
+            entries.firstOrNull { it.seconds == seconds } ?: OFF
+
+        fun formatShortDuration(seconds: Long): String {
+            if (seconds <= 0L) return "Off"
+            return entries.firstOrNull { it.seconds == seconds }?.shortLabel ?: when {
+                seconds < 60L -> "${seconds}s"
+                seconds < 3600L -> "${(seconds + 59L) / 60L}m"
+                seconds < 86400L -> "${(seconds + 3599L) / 3600L}h"
+                else -> "${(seconds + 86399L) / 86400L}d"
+            }
+        }
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class ChatThread(
@@ -113,6 +137,7 @@ data class ChatThread(
     val lastMessage: String = "",
     val lastMessageSenderId: String = "",
     val lastMessageStatus: String = "sent",
+    val ephemeralTtlSec: Long = 0L,
     @ServerTimestamp val lastMessageAt: Timestamp? = null,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -141,11 +166,14 @@ data class ChatMessage(
     val status: String = "sent",
     val reactions: Map<String, String> = emptyMap(),
     val seenBy: Map<String, Long> = emptyMap(),
+    val starredBy: Map<String, Long> = emptyMap(),
     val forwarded: Boolean = false,
     val messageType: String = "text",
     val callType: String = "",
     val callStatus: String = "",
     val callId: String = "",
+    val disappearAfterSec: Long = 0L,
+    val expiresAtMs: Long = 0L,
     val deleted: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
@@ -173,8 +201,23 @@ data class PendingMessage(
     val replyPreview: String = "",
     val createdAtMs: Long = System.currentTimeMillis(),
     val failed: Boolean = false,
-    val errorMessage: String = ""
+    val errorMessage: String = "",
+    val clientId: String = localId
 )
+
+fun reconcilePendingMessages(
+    pending: List<PendingMessage>,
+    confirmedMessages: List<ChatMessage>,
+    chatIdFilter: String? = null
+): List<PendingMessage> {
+    val confirmedIds = confirmedMessages.mapTo(HashSet(confirmedMessages.size)) { it.id }
+    return pending
+        .asSequence()
+        .filter { item -> chatIdFilter == null || item.chatId == chatIdFilter }
+        .filterNot { item -> item.localId in confirmedIds || item.clientId in confirmedIds }
+        .distinctBy { it.clientId.ifBlank { it.localId } }
+        .toList()
+}
 
 data class CallRelayConfig(
     val turnUrl: String = "",

@@ -319,6 +319,7 @@ private fun PulseGramMainHost(
     var lockCheckedOnLaunch by remember { mutableStateOf(false) }
     var isAppLocked by rememberSaveable { mutableStateOf(false) }
     var wasBackgrounded by remember { mutableStateOf(false) }
+    var isAppInForeground by remember { mutableStateOf(true) }
 
     LaunchedEffect(Unit) {
         val initialLock = themePreferences.biometricLockFlow.first()
@@ -350,15 +351,19 @@ private fun PulseGramMainHost(
     DisposableEffect(lifecycleOwner, biometricLockEnabled) {
         val observer = LifecycleEventObserver { _, event ->
             when (event) {
-                Lifecycle.Event.ON_START -> {
+                Lifecycle.Event.ON_START, Lifecycle.Event.ON_RESUME -> {
+                    isAppInForeground = true
+                    PulseNotificationHelper.isAppInForeground = true
                     viewModel.onAppForeground()
-                    if (wasBackgrounded && biometricLockEnabled) {
+                    if (event == Lifecycle.Event.ON_START && wasBackgrounded && biometricLockEnabled) {
                         isAppLocked = true
                     }
                     wasBackgrounded = false
                 }
                 Lifecycle.Event.ON_STOP -> {
                     wasBackgrounded = true
+                    isAppInForeground = false
+                    PulseNotificationHelper.isAppInForeground = false
                     PulseNotificationHelper.activeForegroundChatId = null
                     viewModel.onAppBackground()
                 }
@@ -367,6 +372,7 @@ private fun PulseGramMainHost(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose {
+            PulseNotificationHelper.isAppInForeground = false
             PulseNotificationHelper.activeForegroundChatId = null
             lifecycleOwner.lifecycle.removeObserver(observer)
         }
@@ -379,6 +385,7 @@ private fun PulseGramMainHost(
     var inspectedPost by remember { mutableStateOf<FeedPost?>(null) }
     var sharedCommentsPost by remember { mutableStateOf<FeedPost?>(null) }
     var pendingProfileCallPeer by remember { mutableStateOf<PublicProfile?>(null) }
+    var pendingJumpMessageId by remember { mutableStateOf<String?>(null) }
 
     val profileCallAudioLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -430,8 +437,14 @@ private fun PulseGramMainHost(
 
     val openChat = chats.firstOrNull { it.id == activeChatId }
 
-    DisposableEffect(openChat?.id) {
-        PulseNotificationHelper.activeForegroundChatId = openChat?.id
+    DisposableEffect(openChat?.id, isAppInForeground, isAppLocked, biometricLockEnabled) {
+        val effectivelyViewingChat = isAppInForeground && !(isAppLocked && biometricLockEnabled)
+        val activeId = if (effectivelyViewingChat) openChat?.id else null
+        PulseNotificationHelper.activeForegroundChatId = activeId
+        if (!activeId.isNullOrBlank()) {
+            PulseNotificationHelper.cancelChatNotification(context, activeId)
+            viewModel.dismissInAppBannerForChat(activeId)
+        }
         onDispose {
             if (PulseNotificationHelper.activeForegroundChatId == openChat?.id) {
                 PulseNotificationHelper.activeForegroundChatId = null
@@ -477,7 +490,10 @@ private fun PulseGramMainHost(
                 ghostModeEnabled = ghostModeEnabled,
                 recordingState = recordingState,
                 playbackState = playbackState,
-                onBack = { viewModel.closeChat() },
+                onBack = {
+                    pendingJumpMessageId = null
+                    viewModel.closeChat()
+                },
                 onLoadMoreMessages = { viewModel.loadMoreMessages() },
                 onTextChanged = { text -> viewModel.onComposerTextChanged(openChat.id, text) },
                 onSendMessage = { text, imgB64, replyId, replyPreview ->
@@ -519,7 +535,10 @@ private fun PulseGramMainHost(
                 onCycleVoiceFilter = { viewModel.cycleVoiceFilter() },
                 onStartCall = { peer, isVideo -> viewModel.startCall(peer, isVideo) },
                 onToggleReaction = { msg, emoji -> viewModel.toggleReaction(openChat.id, msg, emoji) },
+                onToggleStarMessage = { msg -> viewModel.toggleStarMessage(openChat.id, msg) },
                 onDeleteMessage = { msgId -> viewModel.deleteMessage(openChat.id, msgId) },
+                onSetEphemeralTimer = { ttlSec -> viewModel.setChatEphemeralTimer(openChat, ttlSec) },
+                onPurgeExpiredMessages = { expiredIds -> viewModel.purgeExpiredMessages(openChat.id, expiredIds) },
                 onOpenUserProfile = { peer -> inspectedUserProfile = peer },
                 allChats = chats,
                 onForwardMessage = { msg, targets, onDone ->
@@ -534,6 +553,8 @@ private fun PulseGramMainHost(
                 chatThemeConfig = chatThemes[openChat.id] ?: com.example.data.ChatThemeConfig(),
                 isDarkTheme = isDarkTheme,
                 onUpdateChatTheme = { cfg -> viewModel.updateChatTheme(openChat.id, cfg) },
+                targetJumpMessageId = pendingJumpMessageId,
+                onTargetJumpMessageConsumed = { pendingJumpMessageId = null },
                 onToast = { viewModel.emitToast(it) }
             )
         } else {
@@ -660,8 +681,8 @@ private fun PulseGramMainHost(
                                             isDarkTheme = isDarkTheme,
                                             cachedMessagesByChat = chatSearchMessages,
                                             isSearchingMessages = isSearchingChatHistory,
-                                            onSearchQueryChanged = { query ->
-                                                viewModel.onChatSearchQueryChanged(query, chats)
+                                            onSearchQueryChanged = { query, hasActiveContentFilter ->
+                                                viewModel.onChatSearchQueryChanged(query, chats, hasActiveContentFilter)
                                             },
                                             onTogglePinChat = { chat ->
                                                 viewModel.togglePinChat(chat, chats)
@@ -680,7 +701,14 @@ private fun PulseGramMainHost(
                                             },
                                             onToast = { viewModel.emitToast(it) },
                                             onToggleGhostMode = { viewModel.toggleGhostMode(it) },
-                                            onOpenChat = { chat -> viewModel.openChat(chat, activeMessages) },
+                                            onOpenChat = { chat ->
+                                                pendingJumpMessageId = null
+                                                viewModel.openChat(chat, activeMessages)
+                                            },
+                                            onOpenChatAtMessage = { chat, msgId ->
+                                                pendingJumpMessageId = msgId
+                                                viewModel.openChat(chat, activeMessages)
+                                            },
                                             onStartDirectChat = { peer ->
                                                 viewModel.startDirectChat(peer) {}
                                             },

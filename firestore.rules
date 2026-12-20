@@ -111,6 +111,7 @@ service cloud.firestore {
              data.lastMessage is string && data.lastMessage.size() <= 500 &&
              (!('lastMessageSenderId' in data) || (data.lastMessageSenderId is string && data.lastMessageSenderId.size() <= 128)) &&
              data.lastMessageStatus in ['sent', 'delivered', 'seen'] &&
+             (!('ephemeralTtlSec' in data) || (data.ephemeralTtlSec is int && data.ephemeralTtlSec >= 0 && data.ephemeralTtlSec <= 2592000)) &&
              (!('lastMessageAt' in data) || (data.lastMessageAt is timestamp && data.lastMessageAt <= request.time)) &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -137,11 +138,14 @@ service cloud.firestore {
              data.status in ['sent', 'delivered', 'seen'] &&
              (!('reactions' in data) || data.reactions is map) &&
              (!('seenBy' in data) || data.seenBy is map) &&
+             (!('starredBy' in data) || (data.starredBy is map && data.starredBy.size() <= 100)) &&
              (!('forwarded' in data) || data.forwarded is bool) &&
              (!('messageType' in data) || data.messageType in ['text', 'call', 'media', 'file', 'video', 'apk', 'document']) &&
              (!('callType' in data) || data.callType in ['', 'voice', 'video']) &&
              (!('callStatus' in data) || data.callStatus in ['', 'missed', 'declined', 'ended', 'failed']) &&
              (!('callId' in data) || (data.callId is string && data.callId.size() <= 128)) &&
+             (!('disappearAfterSec' in data) || (data.disappearAfterSec is int && data.disappearAfterSec >= 0 && data.disappearAfterSec <= 2592000)) &&
+             (!('expiresAtMs' in data) || (data.expiresAtMs is int && data.expiresAtMs >= 0)) &&
              data.deleted is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -369,7 +373,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(chatId) &&
                        request.auth.uid in incoming().participantIds &&
                        incoming().keys().hasAll(['isGroup', 'participantIds', 'adminIds', 'lastMessage', 'lastMessageStatus', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['isGroup', 'groupName', 'groupAvatarBase64', 'participantIds', 'adminIds', 'participantNames', 'participantHandles', 'typingUids', 'unreadBy', 'lastMessage', 'lastMessageSenderId', 'lastMessageStatus', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['isGroup', 'groupName', 'groupAvatarBase64', 'participantIds', 'adminIds', 'participantNames', 'participantHandles', 'typingUids', 'unreadBy', 'lastMessage', 'lastMessageSenderId', 'lastMessageStatus', 'ephemeralTtlSec', 'lastMessageAt', 'createdAt', 'updatedAt']) &&
                        isValidChatThread(incoming());
       allow update: if isSignedIn() && isValidId(chatId) &&
                        request.auth.uid in existing().participantIds &&
@@ -379,6 +383,7 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['lastMessage', 'lastMessageSenderId', 'lastMessageStatus', 'lastMessageAt', 'unreadBy', 'typingUids', 'updatedAt']) ||
                          incoming().diff(existing()).affectedKeys().hasOnly(['typingUids', 'updatedAt']) ||
                          incoming().diff(existing()).affectedKeys().hasOnly(['unreadBy', 'lastMessageStatus', 'updatedAt']) ||
+                         incoming().diff(existing()).affectedKeys().hasOnly(['ephemeralTtlSec', 'updatedAt']) ||
                          (
                            request.auth.uid in existing().adminIds &&
                            incoming().diff(existing()).affectedKeys().hasOnly(['groupName', 'groupAvatarBase64', 'participantIds', 'adminIds', 'participantNames', 'participantHandles', 'unreadBy', 'updatedAt'])
@@ -409,7 +414,7 @@ service cloud.firestore {
                          isChatParticipant(chatId) &&
                          incoming().chatId == chatId &&
                          incoming().keys().hasAll(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'status', 'deleted', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'replyToId', 'replyPreview', 'statusReplyRef', 'status', 'reactions', 'seenBy', 'forwarded', 'messageType', 'callType', 'callStatus', 'callId', 'deleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'fileBase64', 'fileName', 'fileMimeType', 'fileSize', 'replyToId', 'replyPreview', 'statusReplyRef', 'status', 'reactions', 'seenBy', 'starredBy', 'forwarded', 'messageType', 'callType', 'callStatus', 'callId', 'disappearAfterSec', 'expiresAtMs', 'deleted', 'createdAt', 'updatedAt']) &&
                          isValidChatMessage(incoming());
         allow update: if isSignedIn() && isValidId(messageId) &&
                          (isChatParticipant(chatId) || request.auth.uid in existing().participantIds) &&
@@ -419,9 +424,10 @@ service cloud.firestore {
                          isValidChatMessage(incoming()) && (
                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'seenBy', 'updatedAt']) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt']) ||
+                           incoming().diff(existing()).affectedKeys().hasOnly(['starredBy', 'updatedAt']) ||
                            (
                              existing().senderId == request.auth.uid &&
-                             incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'updatedAt'])
+                             incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'fileBase64', 'fileName', 'fileMimeType', 'fileSize', 'updatedAt'])
                            )
                          );
         allow delete: if isSignedIn() && isValidId(messageId) && (

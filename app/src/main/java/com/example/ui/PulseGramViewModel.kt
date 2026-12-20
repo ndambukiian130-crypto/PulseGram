@@ -14,15 +14,18 @@ import com.example.data.ChatThemeConfig
 import com.example.data.ChatThread
 import com.example.data.CursorPage
 import com.example.data.CursorPaginationMerger
+import com.example.data.EphemeralTimerOption
 import com.example.data.FeedPost
 import com.example.data.FirestoreInlineMediaAdapter
 import com.example.data.IceCandidateDoc
 import com.example.data.InAppNotificationBanner
 import com.example.data.MediaUploadAdapter
 import com.example.data.PendingMessage
+import com.example.data.reconcilePendingMessages
 import com.example.data.PostComment
 import com.example.data.PrivateUser
 import com.example.data.PublicProfile
+import com.example.data.PulseE2eeCrypto
 import com.example.data.PulseGramRepository
 import com.example.data.StatusStory
 import com.example.data.ThemePreferences
@@ -59,9 +62,12 @@ import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import org.webrtc.IceCandidate
+import java.util.Collections
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PulseGramViewModel(
@@ -150,14 +156,30 @@ class PulseGramViewModel(
     private val knownChatSnapshots = mutableMapOf<String, Long>()
     private var pendingFcmToken: String? = null
     private var workspaceReady = false
+    @Volatile
+    private var isAppInForeground = true
 
     private val _dismissedCallIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _optimisticOutgoingCall = MutableStateFlow<CallSession?>(null)
+    private val _recentlyEndedCall = MutableStateFlow<CallSession?>(null)
+    private val _answeringCallIds = MutableStateFlow<Set<String>>(emptySet())
+    private val _pendingAnswerCallId = MutableStateFlow<String?>(null)
+    private val cancelledBeforeOfferIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val answeredCallIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val inFlightAnswerIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val appliedIceIds = mutableSetOf<String>()
     private var appliedAnswerForCallId: String? = null
     private var iceObserverJob: Job? = null
     private var activeIceCallId: String? = null
     private var ringTimeoutJob: Job? = null
-    private val loggedCallIds = mutableSetOf<String>()
+    private var activeTimeoutCallId: String? = null
+    private val pendingOutgoingCallIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val trackedCallIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val latestCallsById = ConcurrentHashMap<String, CallSession>()
+    private val loggedCallIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val inFlightClientMessageIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val recentSendFingerprints = ConcurrentHashMap<String, Long>()
+    private val inFlightFileFingerprints = Collections.synchronizedSet(mutableSetOf<String>())
 
     private fun <T> Flow<T>.toUiStateFlow(tagLabel: String): StateFlow<UiState<T>> =
         map<T, UiState<T>> { UiState.Success(it) }
@@ -383,10 +405,12 @@ class PulseGramViewModel(
         callSessionsFlow,
         blockedUidsState
     ) { calls, blocked ->
-        calls.filter { call ->
-            val peerId = if (call.callerId == currentUserId) call.calleeId else call.callerId
-            peerId !in blocked
-        }
+        calls
+            .distinctBy { it.id }
+            .filter { call ->
+                val peerId = if (call.callerId == currentUserId) call.calleeId else call.callerId
+                peerId !in blocked
+            }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
 
     val callBackupsState: StateFlow<List<CallHistoryBackup>> =
@@ -396,14 +420,43 @@ class PulseGramViewModel(
 
     val activeCallSessionState: StateFlow<CallSession?> = combine(
         callSessionsFlow,
-        _dismissedCallIds
-    ) { calls, dismissed ->
+        _dismissedCallIds,
+        _optimisticOutgoingCall,
+        _recentlyEndedCall,
+        _answeringCallIds
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val calls = values[0] as List<CallSession>
+        @Suppress("UNCHECKED_CAST")
+        val dismissed = values[1] as Set<String>
+        val optimistic = values[2] as CallSession?
+        val recentlyEnded = values[3] as CallSession?
+        @Suppress("UNCHECKED_CAST")
+        val answering = values[4] as Set<String>
+
         val nowMs = System.currentTimeMillis()
-        calls.firstOrNull { call ->
+        val liveRemote = calls.firstOrNull { call ->
             val ageMs = nowMs - (call.updatedAt?.toDate()?.time ?: call.createdAt?.toDate()?.time ?: nowMs)
-            val isFresh = ageMs < 2 * 60 * 1000L
             val isLiveStatus = call.status in setOf("ringing", "connecting", "connected", "failed")
+            val isFresh = call.status == "connected" || call.id in answering || ageMs < 2 * 60 * 1000L
             isFresh && isLiveStatus && call.id !in dismissed
+        }?.let { call ->
+            if (call.id in answering && call.status == "ringing") {
+                call.copy(status = "connecting")
+            } else {
+                call
+            }
+        }
+        if (liveRemote != null) {
+            liveRemote
+        } else {
+            val remoteById = calls.associateBy { it.id }
+            val validOptimistic = optimistic?.takeIf { opt ->
+                opt.id !in dismissed &&
+                    opt.id !in cancelledBeforeOfferIds &&
+                    remoteById[opt.id]?.status !in setOf("missed", "declined", "ended", "failed")
+            }
+            validOptimistic ?: recentlyEnded?.takeIf { it.id !in dismissed }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), null)
 
@@ -459,21 +512,38 @@ class PulseGramViewModel(
         _olderMessages
     ) { headUi, older ->
         when (headUi) {
-            is UiState.Success -> UiState.Success(
-                CursorPaginationMerger.mergeMessages(head = headUi.data.items, older = older)
+                    is UiState.Success -> {
+                        val merged = CursorPaginationMerger.mergeMessages(head = headUi.data.items, older = older)
+                        val openChatId = _activeChatId.value
+                        if (!openChatId.isNullOrBlank()) {
+                            val currentPending = _pendingMessages.value
+                            if (currentPending.isNotEmpty() && merged.isNotEmpty()) {
+                                val reconciled = reconcilePendingMessages(
+                                    pending = currentPending,
+                                    confirmedMessages = merged
+                                )
+                                if (reconciled.size != currentPending.size) {
+                                    _pendingMessages.value = reconciled
+                                }
+                            }
+                            if (merged.isNotEmpty()) {
+                                _chatSearchMessages.value = _chatSearchMessages.value + (openChatId to merged)
+                            }
+                        }
+                        UiState.Success(merged)
+                    }
+                    is UiState.Error -> if (older.isNotEmpty()) {
+                        UiState.Success(CursorPaginationMerger.mergeMessages(head = emptyList(), older = older))
+                    } else headUi
+                    UiState.Loading -> if (older.isNotEmpty()) {
+                        UiState.Success(CursorPaginationMerger.mergeMessages(head = emptyList(), older = older))
+                    } else UiState.Loading
+                }
+            }.stateIn(
+                scope = viewModelScope,
+                started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
+                initialValue = UiState.Loading
             )
-            is UiState.Error -> if (older.isNotEmpty()) {
-                UiState.Success(CursorPaginationMerger.mergeMessages(head = emptyList(), older = older))
-            } else headUi
-            UiState.Loading -> if (older.isNotEmpty()) {
-                UiState.Success(CursorPaginationMerger.mergeMessages(head = emptyList(), older = older))
-            } else UiState.Loading
-        }
-    }.stateIn(
-        scope = viewModelScope,
-        started = SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS),
-        initialValue = UiState.Loading
-    )
 
     val activeCommentsState: StateFlow<UiState<List<PostComment>>> =
         _activeCommentsPostId.flatMapLatest { postId ->
@@ -546,11 +616,15 @@ class PulseGramViewModel(
                         val msgTime = chat.lastMessageAt?.toDate()?.time ?: 0L
                         val prevTime = knownChatSnapshots[chat.id] ?: 0L
                         val unreadForMe = (chat.unreadBy[currentUserId] ?: 0L) > 0L
-                        if (msgTime > prevTime &&
+                        val isOpenChat = _activeChatId.value == chat.id ||
+                            PulseNotificationHelper.activeForegroundChatId == chat.id
+                        if (isAppInForeground &&
+                            msgTime > prevTime &&
                             unreadForMe &&
                             chat.lastMessageSenderId.isNotBlank() &&
                             chat.lastMessageSenderId != currentUserId &&
-                            _activeChatId.value != chat.id
+                            !isOpenChat &&
+                            activeCallSessionState.value == null
                         ) {
                             val senderProfile = dirMap[chat.lastMessageSenderId]
                             val title = if (chat.groupChat) {
@@ -575,12 +649,120 @@ class PulseGramViewModel(
             }
         }
 
+        // Sync WebRTC P2P ICE Connected state back into Firestore call document
+        viewModelScope.launch {
+            webRtcCallManager.icePhase.collectLatest { phase ->
+                val call = activeCallSessionState.value ?: return@collectLatest
+                if (call.id in _dismissedCallIds.value) return@collectLatest
+                if (phase == WebRtcIcePhase.CONNECTED && call.status in setOf("ringing", "connecting")) {
+                    PulseNotificationHelper.stopDialingTone()
+                    PulseNotificationHelper.stopRinging()
+                    cancelRingTimeout(call.id)
+                    repository.updateCallStatus(call.id, "connected")
+                }
+            }
+        }
+
+        // Observe call session transitions (including remote decline/end/timeout) to cancel ring timers
+        // immediately, sync outgoing UI terminal status, and record declined/ended calls once.
+        viewModelScope.launch {
+            callSessionsFlow.collectLatest { calls ->
+                val nowMs = System.currentTimeMillis()
+                val optCall = _optimisticOutgoingCall.value
+                if (optCall != null && calls.any { it.id == optCall.id }) {
+                    _optimisticOutgoingCall.value = null
+                }
+                val pendingAnswerTarget = _pendingAnswerCallId.value
+                calls.forEach { call ->
+                    latestCallsById[call.id] = call
+                    if (pendingAnswerTarget != null &&
+                        call.id == pendingAnswerTarget &&
+                        call.status in setOf("missed", "declined", "ended", "failed")
+                    ) {
+                        _pendingAnswerCallId.value = null
+                        emitToast("Call already ended")
+                    }
+                    val ageMs = nowMs - (call.updatedAt?.toDate()?.time ?: call.createdAt?.toDate()?.time ?: nowMs)
+                    if (call.status in setOf("ringing", "connecting", "connected") &&
+                        (call.status == "connected" || call.id in answeredCallIds || ageMs < 2 * 60 * 1000L) &&
+                        call.id !in _dismissedCallIds.value
+                    ) {
+                        trackedCallIds.add(call.id)
+                    }
+                    if (call.status in setOf("missed", "declined", "ended", "failed") &&
+                        trackedCallIds.remove(call.id)
+                    ) {
+                        pendingOutgoingCallIds.remove(call.id)
+                        inFlightAnswerIds.remove(call.id)
+                        _answeringCallIds.value = _answeringCallIds.value - call.id
+                        if (_pendingAnswerCallId.value == call.id) {
+                            _pendingAnswerCallId.value = null
+                        }
+                        if (_optimisticOutgoingCall.value?.id == call.id) {
+                            _optimisticOutgoingCall.value = null
+                        }
+                        cancelRingTimeout(call.id)
+                        PulseNotificationHelper.stopDialingTone()
+                        PulseNotificationHelper.stopRinging()
+                        PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
+                        if (activeIceCallId == call.id) {
+                            stopWebRtcObservers()
+                            webRtcCallManager.closeSession()
+                        }
+                        if (call.id !in _dismissedCallIds.value) {
+                            _recentlyEndedCall.value = call
+                            val statusMessage = when (call.status) {
+                                "declined" -> "Call declined"
+                                "ended" -> "Call ended"
+                                "missed" -> "No answer"
+                                else -> "WebRTC/ICE connection failed — check network or TURN settings"
+                            }
+                            emitToast(statusMessage)
+                            val lingerMs = if (call.status == "failed") 6_000L else 1_300L
+                            launch {
+                                delay(lingerMs)
+                                _dismissedCallIds.value = _dismissedCallIds.value + call.id
+                                if (_recentlyEndedCall.value?.id == call.id) {
+                                    _recentlyEndedCall.value = null
+                                }
+                            }
+                        }
+                        if (call.id !in loggedCallIds) {
+                            val isPrimaryWriter = when (call.status) {
+                                "declined" -> call.calleeId == currentUserId
+                                else -> call.callerId == currentUserId
+                            }
+                            val peer = resolveCallPeer(call)
+                            if (peer != null) {
+                                launch {
+                                    // Deterministic writer + server transaction on callmsg_<callId>:
+                                    // primary side writes right away; secondary side only backfills
+                                    // after a grace delay if the primary device was killed/offline.
+                                    if (!isPrimaryWriter) delay(1_400L)
+                                    logCallEventOnce(
+                                        callId = call.id,
+                                        peer = peer,
+                                        callType = call.callType,
+                                        callStatus = call.status
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Handle WebRTC answer SDP & ICE candidate synchronization for active calls
         var foregroundRingingCallId: String? = null
         viewModelScope.launch {
             activeCallSessionState.collectLatest { call ->
                 if (call == null) {
                     foregroundRingingCallId = null
+                    pendingOutgoingCallIds.clear()
+                    inFlightAnswerIds.clear()
+                    _answeringCallIds.value = emptySet()
+                    cancelRingTimeout()
                     PulseNotificationHelper.stopDialingTone()
                     PulseNotificationHelper.stopRinging()
                     PulseNotificationHelper.activeCallId?.let { activeId ->
@@ -593,9 +775,33 @@ class PulseGramViewModel(
                     return@collectLatest
                 }
 
+                // Terminal preview state already closed WebRTC; don't re-start ICE observers
+                if (call.status in setOf("missed", "declined", "ended", "failed")) {
+                    foregroundRingingCallId = null
+                    cancelRingTimeout(call.id)
+                    PulseNotificationHelper.stopDialingTone()
+                    PulseNotificationHelper.stopRinging()
+                    return@collectLatest
+                }
+
+                // Complete deferred notification "Answer" action once CallSession arrives
+                val deferredAnswerId = _pendingAnswerCallId.value
+                if (deferredAnswerId != null &&
+                    call.id == deferredAnswerId &&
+                    call.calleeId == currentUserId &&
+                    call.status == "ringing" &&
+                    call.offerSdp.isNotBlank()
+                ) {
+                    _pendingAnswerCallId.value = null
+                    acceptIncomingCall(call)
+                    return@collectLatest
+                }
+
                 // Incoming ringing call inside app -> play configured ringtone & vibration once per callId
                 if (call.calleeId == currentUserId &&
                     call.status == "ringing" &&
+                    call.id !in answeredCallIds &&
+                    call.id !in _answeringCallIds.value &&
                     foregroundRingingCallId != call.id
                 ) {
                     foregroundRingingCallId = call.id
@@ -609,8 +815,7 @@ class PulseGramViewModel(
                     appliedAnswerForCallId != call.id
                 ) {
                     PulseNotificationHelper.stopDialingTone()
-                    ringTimeoutJob?.cancel()
-                    ringTimeoutJob = null
+                    cancelRingTimeout(call.id)
                     appliedAnswerForCallId = call.id
                     webRtcCallManager.applyRemoteAnswer(call.answerSdp)
                 }
@@ -619,13 +824,14 @@ class PulseGramViewModel(
                     if (foregroundRingingCallId == call.id) {
                         foregroundRingingCallId = null
                     }
+                    pendingOutgoingCallIds.remove(call.id)
+                    cancelRingTimeout(call.id)
                     PulseNotificationHelper.stopDialingTone()
                     PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
-                    ringTimeoutJob?.cancel()
-                    ringTimeoutJob = null
                 }
 
                 if (activeIceCallId != call.id &&
+                    call.status in setOf("ringing", "connecting", "connected") &&
                     (call.callerId == currentUserId || call.status in setOf("connecting", "connected"))
                 ) {
                     startObservingIceCandidates(call.id)
@@ -635,6 +841,13 @@ class PulseGramViewModel(
     }
 
     private fun showInAppBanner(banner: InAppNotificationBanner) {
+        if (!isAppInForeground ||
+            _activeChatId.value == banner.chatId ||
+            PulseNotificationHelper.activeForegroundChatId == banner.chatId ||
+            activeCallSessionState.value != null
+        ) {
+            return
+        }
         _inAppBanner.value = banner
         PulseNotificationHelper.playChannelAlert(
             context = appCtx,
@@ -653,6 +866,12 @@ class PulseGramViewModel(
     fun dismissInAppBanner() {
         bannerAutoHideJob?.cancel()
         _inAppBanner.value = null
+    }
+
+    fun dismissInAppBannerForChat(chatId: String) {
+        if (_inAppBanner.value?.chatId == chatId) {
+            dismissInAppBanner()
+        }
     }
 
     fun saveFcmToken(token: String) {
@@ -789,12 +1008,20 @@ class PulseGramViewModel(
     }
 
     fun onAppForeground() {
+        isAppInForeground = true
+        PulseNotificationHelper.isAppInForeground = true
+        _activeChatId.value?.let { openId ->
+            PulseNotificationHelper.cancelChatNotification(appCtx, openId)
+            dismissInAppBannerForChat(openId)
+        }
         viewModelScope.launch {
             repository.setOnlinePresence(online = true, ghostMode = ghostModeEnabled.value)
         }
     }
 
     fun onAppBackground() {
+        isAppInForeground = false
+        PulseNotificationHelper.isAppInForeground = false
         val openId = _activeChatId.value
         viewModelScope.launch {
             if (!openId.isNullOrBlank()) {
@@ -848,9 +1075,14 @@ class PulseGramViewModel(
             resetChatPagination()
         }
         _activeChatId.value = chat.id
-        if (_inAppBanner.value?.chatId == chat.id) {
-            dismissInAppBanner()
+        if (currentMessages.isNotEmpty()) {
+            _pendingMessages.value = reconcilePendingMessages(
+                pending = _pendingMessages.value,
+                confirmedMessages = currentMessages
+            )
         }
+        PulseNotificationHelper.cancelChatNotification(appCtx, chat.id)
+        dismissInAppBannerForChat(chat.id)
         viewModelScope.launch {
             repository.markChatOpened(chat, currentMessages, ghostModeEnabled.value)
         }
@@ -1049,10 +1281,14 @@ class PulseGramViewModel(
         }
     }
 
-    fun onChatSearchQueryChanged(query: String, chats: List<ChatThread>) {
+    fun onChatSearchQueryChanged(
+        query: String,
+        chats: List<ChatThread>,
+        hasActiveContentFilter: Boolean = false
+    ) {
         val trimmed = query.trim()
         chatSearchJob?.cancel()
-        if (trimmed.length < 2) {
+        if (trimmed.isEmpty() && !hasActiveContentFilter) {
             _isSearchingChatHistory.value = false
             return
         }
@@ -1066,14 +1302,14 @@ class PulseGramViewModel(
             return
         }
         chatSearchJob = viewModelScope.launch {
-            delay(180L)
+            delay(if (trimmed.isEmpty()) 60L else 180L)
             _isSearchingChatHistory.value = true
             try {
                 val updated = _chatSearchMessages.value.toMutableMap()
                 for (chunk in staleChats.chunked(6)) {
                     chunk.forEach { chat ->
                         try {
-                            val msgs = repository.fetchRecentMessagesForChat(currentUserId, chat.id, perChatLimit = 25L)
+                            val msgs = repository.fetchRecentMessagesForChat(currentUserId, chat.id, perChatLimit = 35L)
                             updated[chat.id] = msgs
                             val stamp = (chat.lastMessageAt ?: chat.updatedAt ?: chat.createdAt)?.toDate()?.time ?: 0L
                             chatSearchFetchedAtMs[chat.id] = stamp.coerceAtLeast(1L)
@@ -1088,6 +1324,40 @@ class PulseGramViewModel(
             } finally {
                 _isSearchingChatHistory.value = false
             }
+        }
+    }
+
+    fun setChatEphemeralTimer(chat: ChatThread, ttlSec: Long) {
+        viewModelScope.launch {
+            repository.updateChatEphemeralTimer(chat.id, ttlSec)
+                .onSuccess {
+                    val label = EphemeralTimerOption.fromSeconds(ttlSec).displayLabel
+                    emitToast(
+                        if (ttlSec <= 0L) "Disappearing messages turned off"
+                        else "Disappearing messages set to $label"
+                    )
+                }
+                .onFailure { emitToast(it.localizedMessage ?: "Could not update disappearing timer") }
+        }
+    }
+
+    private val purgingExpiredMessageIds = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+
+    fun purgeExpiredMessages(chatId: String, expiredIds: List<String>) {
+        val toPurge = expiredIds.filter { id ->
+            id.isNotBlank() && purgingExpiredMessageIds.add("$chatId|$id")
+        }
+        if (toPurge.isEmpty()) return
+        val purgeSet = toPurge.toSet()
+        _olderMessages.value = _olderMessages.value.filterNot { it.id in purgeSet }
+        _chatSearchMessages.value[chatId]?.let { existing ->
+            _chatSearchMessages.value = _chatSearchMessages.value + (chatId to existing.filterNot { it.id in purgeSet })
+        }
+        viewModelScope.launch {
+            repository.purgeExpiredMessages(chatId, toPurge)
+                .onFailure {
+                    toPurge.forEach { purgingExpiredMessageIds.remove("$chatId|$it") }
+                }
         }
     }
 
@@ -1188,8 +1458,8 @@ class PulseGramViewModel(
         replyPreview: String?
     ) {
         viewModelScope.launch {
-            val uploaded = mediaUploadAdapter.prepareVoiceNote(file, durationSec)
-            file.delete()
+            val uploaded = mediaUploadAdapter.prepareVoiceNote(file, durationSec, chatId = chat.id)
+            PulseE2eeCrypto.scrubTempAudioFile(file)
             uploaded.onSuccess { payload ->
                 val myProf = resolveMyPublicProfile()
                 repository.sendMessage(
@@ -1223,6 +1493,7 @@ class PulseGramViewModel(
             audioBase64 = message.audioBase64,
             audioUrl = message.audioUrl,
             fallbackDurationSec = message.audioDurationSec,
+            chatId = message.chatId,
             onError = { emitToast(it) }
         )
     }
@@ -1238,34 +1509,66 @@ class PulseGramViewModel(
     // --- WebRTC 1-on-1 Calls ---
 
     fun startCall(peer: PublicProfile, isVideo: Boolean) {
-        if (activeCallSessionState.value != null) {
+        if (activeCallSessionState.value != null || pendingOutgoingCallIds.isNotEmpty()) {
             emitToast("A call is already active")
             return
         }
         val callId = "call_${UUID.randomUUID().toString().replace("-", "").take(14)}"
         val callTypeWire = if (isVideo) "video" else "voice"
         val participants = listOf(currentUserId, peer.userId)
+        val myProfSnapshot = resolveMyPublicProfile()
+        pendingOutgoingCallIds.add(callId)
+        trackedCallIds.add(callId)
         appliedIceIds.clear()
         appliedAnswerForCallId = null
+        _optimisticOutgoingCall.value = CallSession(
+            id = callId,
+            callerId = currentUserId,
+            callerName = myProfSnapshot.displayName.ifBlank { "Pulse User" },
+            callerAvatarBase64 = myProfSnapshot.avatarBase64,
+            calleeId = peer.userId,
+            calleeName = peer.displayName.ifBlank { "Pulse User" },
+            calleeAvatarBase64 = peer.avatarBase64,
+            participantIds = participants,
+            callType = callTypeWire,
+            status = "ringing"
+        )
         startObservingIceCandidates(callId)
         PulseNotificationHelper.startDialingTone(appCtx)
 
-        ringTimeoutJob?.cancel()
+        cancelRingTimeout()
+        activeTimeoutCallId = callId
         ringTimeoutJob = viewModelScope.launch {
             delay(30_000L)
-            val current = activeCallSessionState.value
-            if (current != null && current.id == callId && current.status == "ringing") {
+            if (!isActive || activeTimeoutCallId != callId) return@launch
+            val current = latestCallsById[callId] ?: activeCallSessionState.value
+            if (current != null &&
+                current.id == callId &&
+                current.status == "ringing" &&
+                current.answerSdp.isBlank() &&
+                callId !in answeredCallIds &&
+                callId !in _answeringCallIds.value &&
+                callId !in _dismissedCallIds.value
+            ) {
                 _dismissedCallIds.value = _dismissedCallIds.value + callId
+                if (_optimisticOutgoingCall.value?.id == callId) {
+                    _optimisticOutgoingCall.value = null
+                }
+                pendingOutgoingCallIds.remove(callId)
+                trackedCallIds.remove(callId)
                 stopWebRtcObservers()
                 webRtcCallManager.closeSession()
-                repository.updateCallStatus(callId, "missed")
+                val authoritativeStatus = repository.updateCallStatus(callId, "missed")
+                    .getOrDefault("missed")
                 logCallEventOnce(
                     callId = callId,
                     peer = peer,
                     callType = callTypeWire,
-                    callStatus = "missed"
+                    callStatus = authoritativeStatus
                 )
-                emitToast("No answer from ${peer.displayName.substringBefore(" ")}")
+                if (authoritativeStatus == "missed") {
+                    emitToast("No answer from ${peer.displayName.substringBefore(" ")}")
+                }
             }
         }
 
@@ -1285,12 +1588,20 @@ class PulseGramViewModel(
             },
             onConnectionFailed = { reason ->
                 viewModelScope.launch {
-                    repository.updateCallStatus(callId, "failed")
+                    if (callId in _dismissedCallIds.value) return@launch
+                    cancelRingTimeout(callId)
+                    PulseNotificationHelper.stopDialingTone()
+                    val authStatus = repository.updateCallStatus(callId, "failed")
+                        .getOrDefault("failed")
+                    pendingOutgoingCallIds.remove(callId)
+                    if (_optimisticOutgoingCall.value?.id == callId) {
+                        _optimisticOutgoingCall.value = null
+                    }
                     logCallEventOnce(
                         callId = callId,
                         peer = peer,
                         callType = callTypeWire,
-                        callStatus = "failed"
+                        callStatus = authStatus
                     )
                     emitToast(reason)
                 }
@@ -1300,6 +1611,10 @@ class PulseGramViewModel(
         webRtcCallManager.createOffer(
             onOfferReady = { offerSdp ->
                 viewModelScope.launch {
+                    if (callId in cancelledBeforeOfferIds || callId in _dismissedCallIds.value) {
+                        pendingOutgoingCallIds.remove(callId)
+                        return@launch
+                    }
                     val myProf = resolveMyPublicProfile()
                     repository.createCallOffer(
                         callId = callId,
@@ -1308,6 +1623,11 @@ class PulseGramViewModel(
                         callType = callTypeWire,
                         offerSdp = offerSdp
                     ).onSuccess {
+                        pendingOutgoingCallIds.remove(callId)
+                        if (callId in cancelledBeforeOfferIds || callId in _dismissedCallIds.value) {
+                            repository.updateCallStatus(callId, "missed")
+                            return@onSuccess
+                        }
                         // High-priority FCM push to ring the recipient's phone in background
                         val channelId = if (isVideo) "calls_video" else "calls_voice"
                         launch {
@@ -1336,6 +1656,13 @@ class PulseGramViewModel(
                             }
                         }
                     }.onFailure {
+                        pendingOutgoingCallIds.remove(callId)
+                        trackedCallIds.remove(callId)
+                        if (_optimisticOutgoingCall.value?.id == callId) {
+                            _optimisticOutgoingCall.value = null
+                        }
+                        cancelRingTimeout(callId)
+                        PulseNotificationHelper.stopDialingTone()
                         webRtcCallManager.closeSession()
                         stopWebRtcObservers()
                         emitToast(it.localizedMessage ?: "Failed to start call")
@@ -1343,6 +1670,13 @@ class PulseGramViewModel(
                 }
             },
             onError = { err ->
+                pendingOutgoingCallIds.remove(callId)
+                trackedCallIds.remove(callId)
+                if (_optimisticOutgoingCall.value?.id == callId) {
+                    _optimisticOutgoingCall.value = null
+                }
+                cancelRingTimeout(callId)
+                PulseNotificationHelper.stopDialingTone()
                 webRtcCallManager.closeSession()
                 stopWebRtcObservers()
                 emitToast(err)
@@ -1351,7 +1685,37 @@ class PulseGramViewModel(
     }
 
     fun acceptIncomingCall(call: CallSession) {
+        if (!inFlightAnswerIds.add(call.id)) return
+        answeredCallIds.add(call.id)
+        if (_pendingAnswerCallId.value == call.id) {
+            _pendingAnswerCallId.value = null
+        }
+        cancelRingTimeout()
+        trackedCallIds.add(call.id)
+        _answeringCallIds.value = _answeringCallIds.value + call.id
         PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
+        PulseNotificationHelper.stopRinging()
+        if (call.offerSdp.isBlank()) {
+            inFlightAnswerIds.remove(call.id)
+            _answeringCallIds.value = _answeringCallIds.value - call.id
+            emitToast("Call signaling offer is missing")
+            return
+        }
+
+        // Immediately claim "connecting" in Firestore so the caller's 30s ring timeout
+        // cancels right away rather than racing while SDP answer is generated.
+        viewModelScope.launch {
+            val syncStatus = repository.updateCallStatus(call.id, "connecting").getOrNull()
+            if (syncStatus in setOf("missed", "declined", "ended", "failed")) {
+                inFlightAnswerIds.remove(call.id)
+                _answeringCallIds.value = _answeringCallIds.value - call.id
+                _dismissedCallIds.value = _dismissedCallIds.value + call.id
+                stopWebRtcObservers()
+                webRtcCallManager.closeSession()
+                emitToast("Call already ended")
+            }
+        }
+
         val isVideo = call.callType == "video"
         appliedIceIds.clear()
         appliedAnswerForCallId = call.id
@@ -1373,10 +1737,15 @@ class PulseGramViewModel(
             },
             onConnectionFailed = { reason ->
                 viewModelScope.launch {
-                    repository.updateCallStatus(call.id, "failed")
+                    inFlightAnswerIds.remove(call.id)
+                    _answeringCallIds.value = _answeringCallIds.value - call.id
+                    if (call.id in _dismissedCallIds.value) return@launch
+                    cancelRingTimeout(call.id)
+                    val authStatus = repository.updateCallStatus(call.id, "failed")
+                        .getOrDefault("failed")
                     val peer = resolveCallPeer(call)
                     if (peer != null) {
-                        logCallEventOnce(call.id, peer, call.callType, "failed")
+                        logCallEventOnce(call.id, peer, call.callType, authStatus)
                     }
                     emitToast(reason)
                 }
@@ -1389,33 +1758,69 @@ class PulseGramViewModel(
             onAnswerReady = { answerSdp ->
                 viewModelScope.launch {
                     repository.answerCall(call.id, answerSdp)
-                        .onFailure { emitToast(it.localizedMessage ?: "Failed to answer call") }
+                        .onFailure { err ->
+                            inFlightAnswerIds.remove(call.id)
+                            _answeringCallIds.value = _answeringCallIds.value - call.id
+                            val msg = err.localizedMessage ?: "Failed to answer call"
+                            if (msg.contains("already", ignoreCase = true)) {
+                                _dismissedCallIds.value = _dismissedCallIds.value + call.id
+                                stopWebRtcObservers()
+                                webRtcCallManager.closeSession()
+                            } else {
+                                repository.updateCallStatus(call.id, "failed")
+                            }
+                            emitToast(msg)
+                        }
                 }
             },
             onError = { err ->
-                webRtcCallManager.closeSession()
-                stopWebRtcObservers()
-                emitToast(err)
+                viewModelScope.launch {
+                    inFlightAnswerIds.remove(call.id)
+                    _answeringCallIds.value = _answeringCallIds.value - call.id
+                    repository.updateCallStatus(call.id, "failed")
+                    stopWebRtcObservers()
+                    webRtcCallManager.closeSession()
+                    emitToast(err)
+                }
             }
         )
     }
 
     fun declineOrEndCall(call: CallSession) {
+        cancelledBeforeOfferIds.add(call.id)
+        answeredCallIds.remove(call.id)
+        inFlightAnswerIds.remove(call.id)
+        _answeringCallIds.value = _answeringCallIds.value - call.id
+        if (_pendingAnswerCallId.value == call.id) {
+            _pendingAnswerCallId.value = null
+        }
+        cancelRingTimeout()
+        pendingOutgoingCallIds.remove(call.id)
+        trackedCallIds.remove(call.id)
+        if (_optimisticOutgoingCall.value?.id == call.id) {
+            _optimisticOutgoingCall.value = null
+        }
+        if (_recentlyEndedCall.value?.id == call.id) {
+            _recentlyEndedCall.value = null
+        }
         PulseNotificationHelper.stopDialingTone()
         PulseNotificationHelper.stopRinging()
         PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
         _dismissedCallIds.value = _dismissedCallIds.value + call.id
         stopWebRtcObservers()
         webRtcCallManager.closeSession()
+        if (call.status in setOf("missed", "declined", "ended", "failed")) {
+            return
+        }
         val nextStatus = when {
             call.status == "ringing" && call.calleeId == currentUserId -> "declined"
             call.status == "ringing" && call.callerId == currentUserId -> "missed"
-            call.status == "failed" -> "failed"
             else -> "ended"
         }
         val peer = resolveCallPeer(call)
         viewModelScope.launch {
-            repository.updateCallStatus(call.id, if (nextStatus == "failed") "ended" else nextStatus)
+            val authStatus = repository.updateCallStatus(call.id, nextStatus)
+                .getOrDefault(nextStatus)
             if (call.status == "ringing" && call.callerId == currentUserId && pushNotificationSender.isConfigured) {
                 try {
                     val token = recipientTokenResolver.resolveToken(call.calleeId)?.trim().orEmpty()
@@ -1436,12 +1841,17 @@ class PulseGramViewModel(
                 } catch (_: Exception) {
                 }
             }
-            if (peer != null && nextStatus in setOf("missed", "declined", "failed")) {
+            val shouldWriteLogHere = when (authStatus) {
+                "declined" -> call.calleeId == currentUserId
+                "missed", "ended", "failed" -> call.callerId == currentUserId || call.status != "ringing"
+                else -> false
+            }
+            if (peer != null && shouldWriteLogHere && authStatus in setOf("missed", "declined", "ended", "failed")) {
                 logCallEventOnce(
                     callId = call.id,
                     peer = peer,
                     callType = call.callType,
-                    callStatus = nextStatus
+                    callStatus = authStatus
                 )
             }
         }
@@ -1450,12 +1860,19 @@ class PulseGramViewModel(
     fun handleIncomingCallIntent(callId: String, action: String) {
         val cleanId = callId.trim()
         if (cleanId.isEmpty()) return
+        cancelRingTimeout(cleanId)
+        PulseNotificationHelper.stopRinging()
         PulseNotificationHelper.dismissCallNotification(appCtx, cleanId)
         if (action == "answer") {
-            viewModelScope.launch {
-                val matched = activeCallSessionState.value?.takeIf { it.id == cleanId }
-                if (matched != null) {
-                    acceptIncomingCall(matched)
+            _pendingAnswerCallId.value = cleanId
+            val latestKnown = latestCallsById[cleanId] ?: activeCallSessionState.value?.takeIf { it.id == cleanId }
+            if (latestKnown != null) {
+                if (latestKnown.status in setOf("missed", "declined", "ended", "failed")) {
+                    _pendingAnswerCallId.value = null
+                    emitToast("Call already ended")
+                } else if (latestKnown.status == "ringing" && latestKnown.offerSdp.isNotBlank()) {
+                    _pendingAnswerCallId.value = null
+                    acceptIncomingCall(latestKnown)
                 }
             }
         }
@@ -1479,10 +1896,12 @@ class PulseGramViewModel(
         callType: String,
         callStatus: String
     ) {
-        if (!loggedCallIds.add(callId)) return
+        val normalizedId = callId.trim()
+        if (normalizedId.isEmpty()) return
+        if (!loggedCallIds.add(normalizedId)) return
         viewModelScope.launch {
             repository.logCallEventInChat(
-                callId = callId,
+                callId = normalizedId,
                 myProfile = resolveMyPublicProfile(),
                 peer = peer,
                 callType = callType,
@@ -1557,9 +1976,16 @@ class PulseGramViewModel(
         }
     }
 
+    private fun cancelRingTimeout(forCallId: String? = null) {
+        if (forCallId == null || activeTimeoutCallId == forCallId) {
+            ringTimeoutJob?.cancel()
+            ringTimeoutJob = null
+            activeTimeoutCallId = null
+        }
+    }
+
     private fun stopWebRtcObservers() {
-        ringTimeoutJob?.cancel()
-        ringTimeoutJob = null
+        cancelRingTimeout()
         iceObserverJob?.cancel()
         iceObserverJob = null
         activeIceCallId = null
@@ -1683,47 +2109,103 @@ class PulseGramViewModel(
         lastTypingSentMs = 0L
 
         val myProf = resolveMyPublicProfile()
-        val localId = retryLocalId ?: "pending_${UUID.randomUUID().toString().take(8)}"
+        val explicitClientId = retryLocalId?.trim()
+            ?.takeIf { it.length in 1..128 && it.matches(Regex("^[a-zA-Z0-9_\\-]+$")) }
+        val fingerprint = "${chat.id}|$trimmed|${imageBase64?.hashCode() ?: 0}|${replyToId.orEmpty()}"
+        val nowMs = System.currentTimeMillis()
+        if (explicitClientId == null) {
+            val prevSentMs = recentSendFingerprints[fingerprint]
+            val hasMatchingInFlight = _pendingMessages.value.any {
+                !it.failed && it.chatId == chat.id && it.text == trimmed &&
+                    it.imageBase64 == imageBase64.orEmpty() && it.clientId in inFlightClientMessageIds
+            }
+            if ((prevSentMs != null && nowMs - prevSentMs < 750L) || hasMatchingInFlight) {
+                return
+            }
+            recentSendFingerprints[fingerprint] = nowMs
+        }
+
+        val clientId = explicitClientId
+            ?: "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        if (!inFlightClientMessageIds.add(clientId)) return
+
         val pendingItem = PendingMessage(
-            localId = localId,
+            localId = clientId,
             chatId = chat.id,
             senderId = currentUserId,
             senderName = myProf.displayName.ifBlank { "Pulse User" },
             text = trimmed,
             imageBase64 = imageBase64.orEmpty(),
             replyToId = replyToId.orEmpty(),
-            replyPreview = replyPreview.orEmpty()
+            replyPreview = replyPreview.orEmpty(),
+            clientId = clientId
         )
-        _pendingMessages.value = _pendingMessages.value.filterNot { it.localId == localId } + pendingItem
+        _pendingMessages.value = _pendingMessages.value.filterNot {
+            it.localId == clientId || it.clientId == clientId
+        } + pendingItem
 
         viewModelScope.launch {
-            repository.sendMessage(
-                chat = chat,
-                myProfile = myProf,
-                text = trimmed,
-                imageBase64 = imageBase64,
-                replyToId = replyToId,
-                replyPreview = replyPreview
-            ).onSuccess {
-                _pendingMessages.value = _pendingMessages.value.filterNot { it.localId == localId }
-                dispatchPushNotification(
-                    chatId = chat.id,
-                    participantIds = chat.participantIds,
-                    senderName = myProf.displayName,
-                    preview = trimmed.ifEmpty { "Photo" }
-                )
-            }.onFailure { err ->
-                val msg = err.localizedMessage ?: "Failed to send"
+            var settled = false
+            try {
+                repository.sendMessage(
+                    chat = chat,
+                    myProfile = myProf,
+                    text = trimmed,
+                    imageBase64 = imageBase64,
+                    replyToId = replyToId,
+                    replyPreview = replyPreview,
+                    clientMessageId = clientId
+                ).onSuccess {
+                    settled = true
+                    _pendingMessages.value = _pendingMessages.value.filterNot {
+                        it.localId == clientId || it.clientId == clientId
+                    }
+                    dispatchPushNotification(
+                        chatId = chat.id,
+                        participantIds = chat.participantIds,
+                        senderName = myProf.displayName,
+                        preview = trimmed.ifEmpty { "Photo" }
+                    )
+                }.onFailure { err ->
+                    settled = true
+                    val msg = err.localizedMessage ?: "Failed to send"
+                    _pendingMessages.value = _pendingMessages.value.map {
+                        if (it.localId == clientId || it.clientId == clientId) {
+                            it.copy(failed = true, errorMessage = msg)
+                        } else it
+                    }
+                    emitToast(msg)
+                }
+            } catch (ce: CancellationException) {
+                settled = true
+                _pendingMessages.value = _pendingMessages.value.filterNot {
+                    it.localId == clientId || it.clientId == clientId
+                }
+                throw ce
+            } catch (t: Throwable) {
+                settled = true
+                val msg = t.localizedMessage ?: "Failed to send"
                 _pendingMessages.value = _pendingMessages.value.map {
-                    if (it.localId == localId) it.copy(failed = true, errorMessage = msg) else it
+                    if (it.localId == clientId || it.clientId == clientId) {
+                        it.copy(failed = true, errorMessage = msg)
+                    } else it
                 }
                 emitToast(msg)
+            } finally {
+                inFlightClientMessageIds.remove(clientId)
+                if (!settled) {
+                    _pendingMessages.value = _pendingMessages.value.filterNot {
+                        (it.localId == clientId || it.clientId == clientId) && !it.failed
+                    }
+                }
             }
         }
     }
 
     fun dismissPendingMessage(localId: String) {
-        _pendingMessages.value = _pendingMessages.value.filterNot { it.localId == localId }
+        _pendingMessages.value = _pendingMessages.value.filterNot {
+            it.localId == localId || it.clientId == localId
+        }
     }
 
     fun sendFileMessage(
@@ -1738,32 +2220,40 @@ class PulseGramViewModel(
         replyPreview: String? = null
     ) {
         if (fileBase64.isBlank()) return
+        val fileKey = "${chat.id}|$fileName|$fileSize|${fileBase64.hashCode()}"
+        if (!inFlightFileFingerprints.add(fileKey)) return
         val myProf = resolveMyPublicProfile()
+        val clientId = "msg_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         viewModelScope.launch {
-            repository.sendMessage(
-                chat = chat,
-                myProfile = myProf,
-                text = caption.trim(),
-                fileBase64 = fileBase64,
-                fileName = fileName,
-                fileMimeType = fileMimeType,
-                fileSize = fileSize,
-                messageType = messageType,
-                replyToId = replyToId,
-                replyPreview = replyPreview
-            ).onSuccess {
-                dispatchPushNotification(
-                    chatId = chat.id,
-                    participantIds = chat.participantIds,
-                    senderName = myProf.displayName,
-                    preview = when (messageType) {
-                        "video" -> "Video: $fileName"
-                        "apk" -> "APK: $fileName"
-                        else -> "File: $fileName"
-                    }
-                )
-            }.onFailure { err ->
-                emitToast(err.localizedMessage ?: "Failed to send attachment")
+            try {
+                repository.sendMessage(
+                    chat = chat,
+                    myProfile = myProf,
+                    text = caption.trim(),
+                    fileBase64 = fileBase64,
+                    fileName = fileName,
+                    fileMimeType = fileMimeType,
+                    fileSize = fileSize,
+                    messageType = messageType,
+                    replyToId = replyToId,
+                    replyPreview = replyPreview,
+                    clientMessageId = clientId
+                ).onSuccess {
+                    dispatchPushNotification(
+                        chatId = chat.id,
+                        participantIds = chat.participantIds,
+                        senderName = myProf.displayName,
+                        preview = when (messageType) {
+                            "video" -> "Video: $fileName"
+                            "apk" -> "APK: $fileName"
+                            else -> "File: $fileName"
+                        }
+                    )
+                }.onFailure { err ->
+                    emitToast(err.localizedMessage ?: "Failed to send attachment")
+                }
+            } finally {
+                inFlightFileFingerprints.remove(fileKey)
             }
         }
     }
@@ -1794,6 +2284,11 @@ class PulseGramViewModel(
                     } else {
                         null
                     },
+                    fileBase64 = source.fileBase64.ifBlank { null },
+                    fileName = source.fileName.ifBlank { null },
+                    fileMimeType = source.fileMimeType.ifBlank { null },
+                    fileSize = if (source.fileBase64.isNotBlank()) source.fileSize else null,
+                    messageType = source.messageType.ifBlank { "text" },
                     forwarded = true
                 ).onSuccess {
                     successCount++
@@ -1801,6 +2296,11 @@ class PulseGramViewModel(
                         source.text.isNotBlank() -> source.text
                         source.audioBase64.isNotBlank() || source.audioUrl.isNotBlank() ->
                             "Voice note (${source.audioDurationSec.coerceAtLeast(1L)}s)"
+                        source.fileBase64.isNotBlank() -> when (source.messageType) {
+                            "video" -> "Video: ${source.fileName.ifBlank { "video" }}"
+                            "apk" -> "APK: ${source.fileName.ifBlank { "app.apk" }}"
+                            else -> "File: ${source.fileName.ifBlank { "attachment" }}"
+                        }
                         else -> "Photo"
                     }
                     dispatchPushNotification(
@@ -1853,6 +2353,32 @@ class PulseGramViewModel(
         }
     }
 
+    fun toggleStarMessage(chatId: String, message: ChatMessage) {
+        if (message.deleted) return
+        viewModelScope.launch {
+            repository.toggleStarMessage(chatId, message)
+                .onSuccess { nowStarred ->
+                    val nextStarredMap = message.starredBy.toMutableMap().apply {
+                        if (nowStarred) put(currentUserId, System.currentTimeMillis())
+                        else remove(currentUserId)
+                    }
+                    if (_olderMessages.value.isNotEmpty() && _activeChatId.value == chatId) {
+                        _olderMessages.value = _olderMessages.value.map { msg ->
+                            if (msg.id == message.id) msg.copy(starredBy = nextStarredMap) else msg
+                        }
+                    }
+                    _chatSearchMessages.value[chatId]?.let { existing ->
+                        val updatedList = existing.map { msg ->
+                            if (msg.id == message.id) msg.copy(starredBy = nextStarredMap) else msg
+                        }
+                        _chatSearchMessages.value = _chatSearchMessages.value + (chatId to updatedList)
+                    }
+                    emitToast(if (nowStarred) "Message starred" else "Removed from starred")
+                }
+                .onFailure { emitToast(it.localizedMessage ?: "Could not update starred message") }
+        }
+    }
+
     fun deleteMessage(chatId: String, messageId: String) {
         viewModelScope.launch {
             repository.deleteMessage(chatId, messageId)
@@ -1866,7 +2392,11 @@ class PulseGramViewModel(
                                     imageBase64 = "",
                                     audioBase64 = "",
                                     audioUrl = "",
-                                    audioDurationSec = 0L
+                                    audioDurationSec = 0L,
+                                    fileBase64 = "",
+                                    fileName = "",
+                                    fileMimeType = "",
+                                    fileSize = 0L
                                 )
                             } else msg
                         }

@@ -36,13 +36,18 @@ import androidx.compose.material.icons.filled.AddComment
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DarkMode
+import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.GroupAdd
+import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Label
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Link
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -84,13 +89,16 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import com.example.data.ChatGlobalSearch
 import com.example.data.ChatMessage
 import com.example.data.ChatTag
 import com.example.data.ChatThemeConfig
 import com.example.data.ChatThread
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.MessageSearchHit
 import com.example.data.PublicProfile
+import com.example.data.SearchContentFilter
 import com.example.data.StatusStory
 import com.example.ui.components.GhostToggleChip
 import com.example.ui.components.MessageStatusCheckmarks
@@ -99,11 +107,6 @@ import com.example.ui.components.StatusStrip
 import com.example.ui.components.StoryRingState
 import com.example.ui.components.formatTimeHHMM
 import kotlinx.coroutines.launch
-
-private data class FilteredChatResult(
-    val chat: ChatThread,
-    val matchedSnippet: String? = null
-)
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -121,7 +124,7 @@ fun ChatsTabScreen(
     isDarkTheme: Boolean = true,
     cachedMessagesByChat: Map<String, List<ChatMessage>> = emptyMap(),
     isSearchingMessages: Boolean = false,
-    onSearchQueryChanged: (String) -> Unit = {},
+    onSearchQueryChanged: (query: String, hasActiveContentFilter: Boolean) -> Unit = { _, _ -> },
     onTogglePinChat: (ChatThread) -> Unit = {},
     onCreateTag: (label: String, colorIndex: Int, assignToChatId: String?) -> Unit = { _, _, _ -> },
     onDeleteTag: (tagId: String) -> Unit = {},
@@ -131,6 +134,7 @@ fun ChatsTabScreen(
     onToggleGhostMode: (Boolean) -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit = {},
     onOpenChat: (ChatThread) -> Unit,
+    onOpenChatAtMessage: (ChatThread, String) -> Unit = { chat, _ -> onOpenChat(chat) },
     onStartDirectChat: (PublicProfile) -> Unit,
     onCreateGroupChat: (groupName: String, members: List<PublicProfile>, groupAvatarBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
@@ -141,6 +145,7 @@ fun ChatsTabScreen(
     var searchQuery by remember { mutableStateOf("") }
     var unreadOnly by remember { mutableStateOf(false) }
     var selectedTagId by remember { mutableStateOf<String?>(null) }
+    var selectedContentFilter by remember { mutableStateOf(SearchContentFilter.ALL) }
     var showNewChatSheet by remember { mutableStateOf(false) }
     var groupCreationMode by remember { mutableStateOf(false) }
     var chatActionTarget by remember { mutableStateOf<ChatThread?>(null) }
@@ -156,109 +161,43 @@ fun ChatsTabScreen(
         pinnedChatIds.filter { it in present }.distinct().take(3)
     }
 
-    fun resolveChatTitle(chat: ChatThread): String {
-        if (chat.groupChat) return chat.groupName.ifBlank { "Group Chat" }
-        val peerId = chat.participantIds.firstOrNull { it != currentUserId } ?: currentUserId
-        return directoryById[peerId]?.displayName?.ifBlank { null }
-            ?: chat.participantNames[peerId]?.ifBlank { null }
-            ?: "Pulse User"
-    }
-
-    fun resolveChatHandle(chat: ChatThread): String {
-        if (chat.groupChat) return ""
-        val peerId = chat.participantIds.firstOrNull { it != currentUserId } ?: currentUserId
-        return directoryById[peerId]?.username?.ifBlank { null }
-            ?: chat.participantHandles[peerId]?.ifBlank { null }
-            ?: ""
-    }
-
-    fun findMatchingMemberName(chat: ChatThread, normalizedQuery: String): String? {
-        if (normalizedQuery.isEmpty()) return null
-        val handleQuery = normalizedQuery.removePrefix("@")
-        return chat.participantIds
-            .filter { it != currentUserId }
-            .firstNotNullOfOrNull { pid ->
-                val profile = directoryById[pid]
-                val name = profile?.displayName?.ifBlank { null } ?: chat.participantNames[pid].orEmpty()
-                val handle = profile?.username?.ifBlank { null } ?: chat.participantHandles[pid].orEmpty()
-                when {
-                    name.lowercase().contains(normalizedQuery) -> name
-                    handleQuery.isNotEmpty() && handle.lowercase().contains(handleQuery) ->
-                        if (name.isNotBlank()) "$name (@$handle)" else "@$handle"
-                    else -> null
-                }
-            }
-    }
+    fun resolveChatTitle(chat: ChatThread): String =
+        ChatGlobalSearch.resolveChatTitle(chat, currentUserId, directoryById)
 
     val normalizedQuery = remember(searchQuery) { searchQuery.trim().lowercase() }
+    val hasActiveContentFilter = selectedContentFilter != SearchContentFilter.ALL
+    val isSearchModeActive = normalizedQuery.isNotEmpty() || hasActiveContentFilter
 
-    val filteredChatResults = remember(
+    val searchResults = remember(
         chats,
-        normalizedQuery,
+        searchQuery,
         unreadOnly,
         activeSelectedTagId,
         chatTagIds,
+        tagsById,
         directoryById,
+        myProfile,
         cachedMessagesByChat,
-        activePinnedIds
+        activePinnedIds,
+        selectedContentFilter
     ) {
-        chats.mapNotNull { chat ->
-            val unreadCount = chat.unreadBy[currentUserId] ?: 0L
-            if (unreadOnly && unreadCount <= 0L) return@mapNotNull null
-            if (activeSelectedTagId != null && activeSelectedTagId !in chatTagIds[chat.id].orEmpty()) {
-                return@mapNotNull null
-            }
-
-            if (normalizedQuery.isEmpty()) {
-                return@mapNotNull FilteredChatResult(chat = chat)
-            }
-
-            val title = resolveChatTitle(chat)
-            val handle = resolveChatHandle(chat)
-            val handleQuery = normalizedQuery.removePrefix("@")
-
-            val matchesTitle = title.lowercase().contains(normalizedQuery)
-            val matchesDirectHandle = handleQuery.isNotEmpty() && handle.lowercase().contains(handleQuery)
-            val matchesLastMessage = chat.lastMessage.lowercase().contains(normalizedQuery)
-            val matchedMember = findMatchingMemberName(chat, normalizedQuery)
-
-            val matchedHistoryMsg = cachedMessagesByChat[chat.id]
-                ?.firstOrNull { msg ->
-                    !msg.deleted &&
-                        msg.text.isNotBlank() &&
-                        msg.text.lowercase().contains(normalizedQuery)
-                }
-
-            when {
-                matchesLastMessage -> FilteredChatResult(chat = chat)
-                matchedHistoryMsg != null -> {
-                    val senderPrefix = if (matchedHistoryMsg.senderId == currentUserId) {
-                        "You: "
-                    } else if (chat.groupChat) {
-                        val sender = directoryById[matchedHistoryMsg.senderId]?.displayName
-                            ?: chat.participantNames[matchedHistoryMsg.senderId]
-                            ?: matchedHistoryMsg.senderName
-                        "${sender.substringBefore(" ")}: "
-                    } else {
-                        ""
-                    }
-                    val snippet = buildMatchSnippet(matchedHistoryMsg.text, normalizedQuery)
-                    FilteredChatResult(chat = chat, matchedSnippet = "$senderPrefix$snippet")
-                }
-                matchesTitle || matchesDirectHandle -> FilteredChatResult(chat = chat)
-                matchedMember != null -> FilteredChatResult(
-                    chat = chat,
-                    matchedSnippet = "Participant: $matchedMember"
-                )
-                else -> null
-            }
-        }.sortedWith(
-            compareBy<FilteredChatResult> { result ->
-                val idx = activePinnedIds.indexOf(result.chat.id)
-                if (idx >= 0) idx else Int.MAX_VALUE
-            }
+        ChatGlobalSearch.filter(
+            query = searchQuery,
+            chats = chats,
+            currentUserId = currentUserId,
+            myProfile = myProfile,
+            directoryById = directoryById,
+            cachedMessagesByChat = cachedMessagesByChat,
+            unreadOnly = unreadOnly,
+            selectedTagId = activeSelectedTagId,
+            chatTagIds = chatTagIds,
+            tagsById = tagsById,
+            pinnedChatIds = activePinnedIds,
+            contentFilter = selectedContentFilter
         )
     }
+    val filteredChatResults = searchResults.conversations
+    val filteredMessageHits = searchResults.messages
 
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
@@ -300,16 +239,29 @@ fun ChatsTabScreen(
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             val unreadTotal = chats.sumOf { it.unreadBy[currentUserId] ?: 0L }
-                            Text(
-                                text = when {
-                                    ghostModeEnabled -> "Ghost Mode active • Receipts hidden"
-                                    unreadTotal > 0 -> "$unreadTotal unread messages"
-                                    else -> "Real-time chats & groups"
-                                },
-                                style = MaterialTheme.typography.bodySmall,
-                                color = if (ghostModeEnabled) MaterialTheme.colorScheme.primary
-                                else MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = "End-to-end encrypted",
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                                Text(
+                                    text = when {
+                                        ghostModeEnabled -> "Ghost Mode • AES-GCM E2EE"
+                                        unreadTotal > 0 -> "$unreadTotal unread • Encrypted"
+                                        else -> "End-to-end encrypted (AES-256-GCM)"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (ghostModeEnabled) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(8.dp))
                         Row(
@@ -318,14 +270,13 @@ fun ChatsTabScreen(
                         ) {
                             IconButton(
                                 onClick = { onToggleDarkTheme(!isDarkTheme) },
-                                modifier = Modifier
-                                    .size(40.dp)
-                                    .testTag("global_theme_toggle_button")
+                                modifier = Modifier.testTag("global_theme_toggle_button")
                             ) {
                                 Icon(
                                     imageVector = if (isDarkTheme) Icons.Filled.DarkMode else Icons.Filled.LightMode,
                                     contentDescription = if (isDarkTheme) "Switch to light mode" else "Switch to dark mode",
-                                    tint = MaterialTheme.colorScheme.primary
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                             GhostToggleChip(
@@ -341,9 +292,9 @@ fun ChatsTabScreen(
                         value = searchQuery,
                         onValueChange = { next ->
                             searchQuery = next
-                            onSearchQueryChanged(next)
+                            onSearchQueryChanged(next, hasActiveContentFilter)
                         },
-                        placeholder = { Text("Search messages, names, or @handles...") },
+                        placeholder = { Text("Search messages, keywords, or @handles...") },
                         leadingIcon = {
                             Icon(Icons.Filled.Search, contentDescription = "Search chats")
                         },
@@ -352,7 +303,7 @@ fun ChatsTabScreen(
                                 IconButton(
                                     onClick = {
                                         searchQuery = ""
-                                        onSearchQueryChanged("")
+                                        onSearchQueryChanged("", hasActiveContentFilter)
                                     },
                                     modifier = Modifier.testTag("clear_chat_search_button")
                                 ) {
@@ -364,7 +315,7 @@ fun ChatsTabScreen(
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                         keyboardActions = KeyboardActions(
                             onSearch = {
-                                onSearchQueryChanged(searchQuery)
+                                onSearchQueryChanged(searchQuery, hasActiveContentFilter)
                                 focusManager.clearFocus()
                             }
                         ),
@@ -399,16 +350,115 @@ fun ChatsTabScreen(
                     ) {
                         item(key = "filter_all") {
                             FilterChip(
-                                selected = !unreadOnly && activeSelectedTagId == null,
+                                selected = !unreadOnly && activeSelectedTagId == null && selectedContentFilter == SearchContentFilter.ALL,
                                 onClick = {
                                     unreadOnly = false
                                     selectedTagId = null
+                                    selectedContentFilter = SearchContentFilter.ALL
+                                    onSearchQueryChanged(searchQuery, false)
                                 },
                                 label = { Text("All") },
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
                                     selectedLabelColor = MaterialTheme.colorScheme.primary
-                                )
+                                ),
+                                modifier = Modifier.testTag("search_filter_all")
+                            )
+                        }
+                        item(key = "filter_media") {
+                            val selected = selectedContentFilter == SearchContentFilter.MEDIA
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val nextFilter = if (selected) SearchContentFilter.ALL else SearchContentFilter.MEDIA
+                                    selectedContentFilter = nextFilter
+                                    onSearchQueryChanged(searchQuery, nextFilter != SearchContentFilter.ALL)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Image,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text("Media") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("search_filter_media")
+                            )
+                        }
+                        item(key = "filter_links") {
+                            val selected = selectedContentFilter == SearchContentFilter.LINKS
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val nextFilter = if (selected) SearchContentFilter.ALL else SearchContentFilter.LINKS
+                                    selectedContentFilter = nextFilter
+                                    onSearchQueryChanged(searchQuery, nextFilter != SearchContentFilter.ALL)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Link,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text("Links") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("search_filter_links")
+                            )
+                        }
+                        item(key = "filter_documents") {
+                            val selected = selectedContentFilter == SearchContentFilter.DOCUMENTS
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val nextFilter = if (selected) SearchContentFilter.ALL else SearchContentFilter.DOCUMENTS
+                                    selectedContentFilter = nextFilter
+                                    onSearchQueryChanged(searchQuery, nextFilter != SearchContentFilter.ALL)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Description,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text("Documents") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("search_filter_documents")
+                            )
+                        }
+                        item(key = "filter_starred") {
+                            val selected = selectedContentFilter == SearchContentFilter.STARRED
+                            FilterChip(
+                                selected = selected,
+                                onClick = {
+                                    val nextFilter = if (selected) SearchContentFilter.ALL else SearchContentFilter.STARRED
+                                    selectedContentFilter = nextFilter
+                                    onSearchQueryChanged(searchQuery, nextFilter != SearchContentFilter.ALL)
+                                },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Filled.Star,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                label = { Text("Starred") },
+                                colors = FilterChipDefaults.filterChipColors(
+                                    selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
+                                    selectedLabelColor = MaterialTheme.colorScheme.primary
+                                ),
+                                modifier = Modifier.testTag("search_filter_starred")
                             )
                         }
                         item(key = "filter_unread") {
@@ -419,7 +469,8 @@ fun ChatsTabScreen(
                                 colors = FilterChipDefaults.filterChipColors(
                                     selectedContainerColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.18f),
                                     selectedLabelColor = MaterialTheme.colorScheme.primary
-                                )
+                                ),
+                                modifier = Modifier.testTag("search_filter_unread")
                             )
                         }
                         items(customTags, key = { "filter_tag_${it.id}" }) { tag ->
@@ -463,16 +514,19 @@ fun ChatsTabScreen(
                         }
                     }
 
-                    if (normalizedQuery.isNotEmpty() || activePinnedIds.isNotEmpty()) {
+                    if (isSearchModeActive || activePinnedIds.isNotEmpty()) {
                         Spacer(modifier = Modifier.height(2.dp))
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.End,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
-                            if (normalizedQuery.isNotEmpty()) {
+                            if (isSearchModeActive) {
+                                val convoCount = filteredChatResults.size
+                                val msgCount = filteredMessageHits.size
+                                val filterPrefix = if (hasActiveContentFilter) "${selectedContentFilter.label} • " else ""
                                 Text(
-                                    text = "${filteredChatResults.size} result${if (filteredChatResults.size == 1) "" else "s"}",
+                                    text = "$filterPrefix$convoCount conversation${if (convoCount == 1) "" else "s"} • $msgCount message${if (msgCount == 1) "" else "s"}",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
@@ -495,7 +549,7 @@ fun ChatsTabScreen(
                 }
             }
 
-            if (normalizedQuery.isEmpty()) {
+            if (!isSearchModeActive) {
                 item(key = "status_strip") {
                     StatusStrip(
                         myName = myProfile?.displayName ?: "You",
@@ -510,7 +564,8 @@ fun ChatsTabScreen(
                 }
             }
 
-            if (filteredChatResults.isEmpty()) {
+            val noSearchResults = filteredChatResults.isEmpty() && filteredMessageHits.isEmpty()
+            if (noSearchResults) {
                 item(key = "empty_chats") {
                     Column(
                         modifier = Modifier
@@ -519,7 +574,11 @@ fun ChatsTabScreen(
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
                         Icon(
-                            imageVector = if (normalizedQuery.isNotEmpty()) Icons.Filled.Search else Icons.AutoMirrored.Filled.Chat,
+                            imageVector = when {
+                                selectedContentFilter == SearchContentFilter.STARRED -> Icons.Filled.Star
+                                isSearchModeActive -> Icons.Filled.Search
+                                else -> Icons.AutoMirrored.Filled.Chat
+                            },
                             contentDescription = null,
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.size(44.dp)
@@ -527,7 +586,7 @@ fun ChatsTabScreen(
                         Spacer(modifier = Modifier.height(12.dp))
                         Text(
                             text = when {
-                                normalizedQuery.isNotEmpty() -> "No matches found"
+                                isSearchModeActive -> "No matches found"
                                 unreadOnly -> "All caught up!"
                                 else -> "No conversations yet"
                             },
@@ -537,8 +596,12 @@ fun ChatsTabScreen(
                         Spacer(modifier = Modifier.height(4.dp))
                         Text(
                             text = when {
+                                hasActiveContentFilter && normalizedQuery.isNotEmpty() ->
+                                    "No ${selectedContentFilter.label.lowercase()} messages match \"${searchQuery.trim()}\"."
+                                hasActiveContentFilter ->
+                                    "No ${selectedContentFilter.label.lowercase()} messages found across your recent chats."
                                 normalizedQuery.isNotEmpty() ->
-                                    "No conversations, participants, or messages match \"${searchQuery.trim()}\"."
+                                    "No conversations, participants, or decrypted messages match \"${searchQuery.trim()}\"."
                                 else ->
                                     "Tap the + button to start a live chat or create a group with registered friends."
                             },
@@ -546,17 +609,18 @@ fun ChatsTabScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             textAlign = TextAlign.Center
                         )
-                        if (normalizedQuery.isNotEmpty()) {
+                        if (isSearchModeActive) {
                             Spacer(modifier = Modifier.height(16.dp))
                             OutlinedButton(
                                 onClick = {
                                     searchQuery = ""
-                                    onSearchQueryChanged("")
+                                    selectedContentFilter = SearchContentFilter.ALL
+                                    onSearchQueryChanged("", false)
                                 },
                                 shape = RoundedCornerShape(12.dp),
                                 modifier = Modifier.testTag("empty_clear_chat_search_button")
                             ) {
-                                Text("Clear search")
+                                Text(if (hasActiveContentFilter && normalizedQuery.isEmpty()) "Reset filter" else "Clear search")
                             }
                         } else if (directory.isEmpty()) {
                             Spacer(modifier = Modifier.height(16.dp))
@@ -582,6 +646,20 @@ fun ChatsTabScreen(
                     }
                 }
             } else {
+                if (isSearchModeActive && filteredChatResults.isNotEmpty()) {
+                    item(key = "search_conversations_header") {
+                        Text(
+                            text = "CONVERSATIONS (${filteredChatResults.size})",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .testTag("search_conversations_header")
+                        )
+                    }
+                }
+
                 items(filteredChatResults, key = { it.chat.id }) { result ->
                     val chat = result.chat
                     val peerId = chat.participantIds.firstOrNull { it != currentUserId }
@@ -594,7 +672,8 @@ fun ChatsTabScreen(
                     val assignedTags = chatTagIds[chat.id].orEmpty().mapNotNull { tagsById[it] }
                     ChatThreadRow(
                         chat = chat,
-                        title = resolveChatTitle(chat),
+                        title = result.title,
+                        peerHandle = result.handle,
                         avatarBase64 = if (chat.groupChat) chat.groupAvatarBase64 else (peerProfile?.avatarBase64 ?: ""),
                         colorSeed = if (chat.groupChat) chat.id else (peerId ?: chat.id),
                         peerOnline = !ghostModeEnabled && !chat.groupChat && peerProfile != null && !peerProfile.ghostMode && peerProfile.online,
@@ -613,6 +692,41 @@ fun ChatsTabScreen(
                         onClick = { onOpenChat(chat) },
                         onLongClick = { chatActionTarget = chat }
                     )
+                }
+
+                if (isSearchModeActive && filteredMessageHits.isNotEmpty()) {
+                    item(key = "search_messages_header") {
+                        Column {
+                            if (filteredChatResults.isNotEmpty()) {
+                                HorizontalDivider(
+                                    color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f),
+                                    modifier = Modifier.padding(vertical = 6.dp)
+                                )
+                            }
+                            Text(
+                                text = if (hasActiveContentFilter) {
+                                    "${selectedContentFilter.label.uppercase()} (${filteredMessageHits.size})"
+                                } else {
+                                    "MESSAGES (${filteredMessageHits.size})"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier
+                                    .padding(horizontal = 16.dp, vertical = 6.dp)
+                                    .testTag("search_messages_header")
+                            )
+                        }
+                    }
+
+                    items(filteredMessageHits, key = { "msg_hit_${it.chat.id}_${it.message.id}" }) { hit ->
+                        MessageSearchResultRow(
+                            hit = hit,
+                            currentUserId = currentUserId,
+                            searchQuery = normalizedQuery,
+                            onClick = { onOpenChatAtMessage(hit.chat, hit.message.id) }
+                        )
+                    }
                 }
             }
         }
@@ -1091,11 +1205,121 @@ private fun NewGroupBuilderSheetContent(
     }
 }
 
+@Composable
+private fun MessageSearchResultRow(
+    hit: MessageSearchHit,
+    currentUserId: String,
+    searchQuery: String,
+    onClick: () -> Unit
+) {
+    val highlightColor = MaterialTheme.colorScheme.primary
+    val handleHighlightQuery = searchQuery.removePrefix("@")
+    val senderLine = buildString {
+        if (hit.message.senderId == currentUserId) {
+            append("You")
+            if (hit.senderHandle.isNotBlank()) append(" (@${hit.senderHandle})")
+        } else {
+            append(hit.senderDisplayName)
+            if (hit.senderHandle.isNotBlank()) append(" (@${hit.senderHandle})")
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp)
+            .testTag("search_message_row_${hit.message.id}"),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        PulseAvatar(
+            name = hit.chatTitle,
+            colorSeed = hit.chatColorSeed,
+            avatarBase64 = hit.chatAvatarBase64,
+            size = 44.dp,
+            isGroup = hit.chat.groupChat
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Column(modifier = Modifier.weight(1f)) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = hit.chatTitle,
+                    style = MaterialTheme.typography.titleSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                if (hit.isStarred) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Icon(
+                        imageVector = Icons.Filled.Star,
+                        contentDescription = "Starred message",
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                    text = formatTimeHHMM(hit.message.createdAt),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(
+                    text = highlightKeyword(
+                        text = senderLine,
+                        normalizedQuery = if (searchQuery.startsWith("@")) handleHighlightQuery else searchQuery,
+                        highlightColor = highlightColor
+                    ),
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false)
+                )
+                if (hit.attachmentLabel != null) {
+                    Surface(
+                        shape = RoundedCornerShape(6.dp),
+                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                    ) {
+                        Text(
+                            text = hit.attachmentLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            maxLines = 1,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(2.dp))
+            Text(
+                text = highlightKeyword(hit.snippet, searchQuery, highlightColor),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+    }
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ChatThreadRow(
     chat: ChatThread,
     title: String,
+    peerHandle: String = "",
     avatarBase64: String,
     colorSeed: String,
     peerOnline: Boolean,
@@ -1111,6 +1335,7 @@ private fun ChatThreadRow(
     onLongClick: () -> Unit = {}
 ) {
     val highlightColor = MaterialTheme.colorScheme.primary
+    val handleHighlight = searchQuery.removePrefix("@")
     val unreadCount = chat.unreadBy[currentUserId] ?: 0L
     val activeTypers = if (ghostModeEnabled) {
         emptyList()
@@ -1161,14 +1386,29 @@ private fun ChatThreadRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(
-                    text = highlightKeyword(title, searchQuery, highlightColor),
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onBackground,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
+                Row(
+                    modifier = Modifier.weight(1f),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = highlightKeyword(title, searchQuery, highlightColor),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = MaterialTheme.colorScheme.onBackground,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    if (searchQuery.isNotEmpty() && peerHandle.isNotBlank()) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = highlightKeyword("@$peerHandle", handleHighlight, highlightColor),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.width(8.dp))
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     if (isPinned) {
@@ -1205,7 +1445,11 @@ private fun ChatThreadRow(
                     )
                 } else if (matchedSnippet != null) {
                     Text(
-                        text = highlightKeyword(matchedSnippet, searchQuery, highlightColor),
+                        text = highlightKeyword(
+                            text = matchedSnippet,
+                            normalizedQuery = if (searchQuery.startsWith("@")) handleHighlight else searchQuery,
+                            highlightColor = highlightColor
+                        ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         maxLines = 1,
@@ -1278,17 +1522,6 @@ private fun ChatThreadRow(
             }
         }
     }
-}
-
-private fun buildMatchSnippet(fullText: String, normalizedQuery: String): String {
-    val clean = fullText.replace('\n', ' ').trim()
-    val idx = clean.lowercase().indexOf(normalizedQuery)
-    if (idx < 0 || clean.length <= 72) return clean
-    val start = (idx - 22).coerceAtLeast(0)
-    val end = (idx + normalizedQuery.length + 38).coerceAtMost(clean.length)
-    val prefix = if (start > 0) "…" else ""
-    val suffix = if (end < clean.length) "…" else ""
-    return "$prefix${clean.substring(start, end).trim()}$suffix"
 }
 
 private fun highlightKeyword(

@@ -83,6 +83,8 @@ class WebRtcCallManager(context: Context) {
     private var remoteRenderer: SurfaceViewRenderer? = null
 
     private var localCandidateCallback: ((IceCandidate) -> Unit)? = null
+    private var connectionFailedCallback: ((String) -> Unit)? = null
+    private var sessionGeneration: Long = 0L
     private var remoteDescriptionSet = false
     private val pendingRemoteIce = mutableListOf<IceCandidate>()
     private var iceRestartAttempted = false
@@ -123,8 +125,10 @@ class WebRtcCallManager(context: Context) {
         onConnectionFailed: (String) -> Unit
     ) {
         closeSession()
+        val generation = ++sessionGeneration
         iceRestartAttempted = false
         localCandidateCallback = onLocalIceCandidate
+        connectionFailedCallback = onConnectionFailed
         _icePhase.value = WebRtcIcePhase.GATHERING
         _diagnosticNote.value = if (relayConfig.isConfigured) {
             "Using STUN + custom TURN relay server"
@@ -191,7 +195,9 @@ class WebRtcCallManager(context: Context) {
                                 val reason = "Carrier NAT or firewall blocked P2P connection (add a TURN relay in Settings)."
                                 _icePhase.value = WebRtcIcePhase.NAT_BLOCKED_FAILED
                                 _diagnosticNote.value = reason
-                                onConnectionFailed(reason)
+                                if (sessionGeneration == generation) {
+                                    connectionFailedCallback?.invoke(reason)
+                                }
                             }
                         } else {
                             val reason = if (relayConfig.isConfigured) {
@@ -201,7 +207,9 @@ class WebRtcCallManager(context: Context) {
                             }
                             _icePhase.value = WebRtcIcePhase.NAT_BLOCKED_FAILED
                             _diagnosticNote.value = reason
-                            onConnectionFailed(reason)
+                            if (sessionGeneration == generation) {
+                                connectionFailedCallback?.invoke(reason)
+                            }
                         }
                     }
                     PeerConnection.IceConnectionState.DISCONNECTED -> {
@@ -238,7 +246,9 @@ class WebRtcCallManager(context: Context) {
             val err = "Could not initialize WebRTC PeerConnection."
             _icePhase.value = WebRtcIcePhase.NAT_BLOCKED_FAILED
             _diagnosticNote.value = err
-            onConnectionFailed(err)
+            if (sessionGeneration == generation) {
+                connectionFailedCallback?.invoke(err)
+            }
             return
         }
         peerConnection = pc
@@ -414,7 +424,9 @@ class WebRtcCallManager(context: Context) {
     }
 
     fun closeSession() {
+        sessionGeneration++
         localCandidateCallback = null
+        connectionFailedCallback = null
         remoteDescriptionSet = false
         pendingRemoteIce.clear()
         _hasRemoteVideo.value = false

@@ -1,6 +1,10 @@
 package com.example.ui.screens
 
+import android.Manifest
+import android.content.pm.PackageManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.RepeatMode
@@ -78,6 +82,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.core.content.ContextCompat
 import com.example.data.CallSession
 import com.example.data.WebRtcCallManager
 import com.example.data.WebRtcIcePhase
@@ -115,16 +120,52 @@ fun CallOverlayScreen(
     val isCaller = call.callerId == currentUserId
     val isIncomingRinging = !isCaller && call.status == "ringing"
     val isVideo = call.callType == "video"
-    val isConnected = icePhase == WebRtcIcePhase.CONNECTED
-    val isFailed = icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED || call.status == "failed"
+    val isDeclined = call.status == "declined"
+    val isEnded = call.status == "ended"
+    val isMissed = call.status == "missed"
+    val isTerminal = isDeclined || isEnded || isMissed
+    val isFailed = !isTerminal && (icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED || call.status == "failed")
+    val isConnected = !isTerminal && !isFailed && (icePhase == WebRtcIcePhase.CONNECTED || call.status == "connected")
 
     val peerName = if (isCaller) call.calleeName else call.callerName
     val peerAvatar = if (isCaller) call.calleeAvatarBase64 else call.callerAvatarBase64
     val peerId = if (isCaller) call.calleeId else call.callerId
 
+    val overlayContext = LocalContext.current
     var callDurationSec by remember(call.id) { mutableIntStateOf(0) }
     var controlsVisible by remember(call.id) { mutableStateOf(true) }
     var showDiagnostics by remember(call.id) { mutableStateOf(false) }
+
+    val answerPermissionsLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { grants ->
+        val audioGranted = grants[Manifest.permission.RECORD_AUDIO] == true ||
+            ContextCompat.checkSelfPermission(overlayContext, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (audioGranted) {
+            onAccept()
+        }
+    }
+
+    fun triggerAnswerWithPermissions() {
+        val audioOk = ContextCompat.checkSelfPermission(
+            overlayContext,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        val camOk = !isVideo || ContextCompat.checkSelfPermission(
+            overlayContext,
+            Manifest.permission.CAMERA
+        ) == PackageManager.PERMISSION_GRANTED
+        if (audioOk && camOk) {
+            onAccept()
+        } else {
+            val needed = if (isVideo) {
+                arrayOf(Manifest.permission.RECORD_AUDIO, Manifest.permission.CAMERA)
+            } else {
+                arrayOf(Manifest.permission.RECORD_AUDIO)
+            }
+            answerPermissionsLauncher.launch(needed)
+        }
+    }
 
     LaunchedEffect(isConnected, call.id) {
         if (isConnected) {
@@ -142,6 +183,9 @@ fun CallOverlayScreen(
     }
 
     val statusText = when {
+        isDeclined -> "Call declined"
+        isEnded -> "Call ended"
+        isMissed -> "No answer"
         isFailed -> "Connection Blocked (NAT / TURN Needed)"
         isConnected -> "Connected • $formattedDuration"
         isIncomingRinging -> if (isVideo) "Incoming Video Call" else "Incoming Voice Call"
@@ -151,7 +195,8 @@ fun CallOverlayScreen(
     }
 
     val accentColor = when {
-        isFailed -> PulseCoral
+        isDeclined || isMissed || isFailed -> PulseCoral
+        isEnded -> Color.White.copy(alpha = 0.7f)
         isConnected -> PulseEmerald
         isVideo -> PulseViolet
         else -> Color(0xFF29B6F6)
@@ -501,8 +546,13 @@ fun CallOverlayScreen(
                         }
                     }
 
+                    val resolvedDiagnosticText = when {
+                        diagnosticNote.isNotBlank() -> diagnosticNote
+                        isFailed -> "WebRTC ICE/NAT traversal failed. Add a TURN relay in Profile → Call Settings."
+                        else -> ""
+                    }
                     AnimatedVisibility(visible = showDiagnostics || isFailed) {
-                        if (diagnosticNote.isNotBlank()) {
+                        if (resolvedDiagnosticText.isNotBlank()) {
                             Surface(
                                 shape = RoundedCornerShape(14.dp),
                                 color = if (isFailed) PulseCoral.copy(alpha = 0.22f)
@@ -530,7 +580,7 @@ fun CallOverlayScreen(
                                         )
                                     }
                                     Text(
-                                        text = diagnosticNote,
+                                        text = resolvedDiagnosticText,
                                         style = MaterialTheme.typography.bodySmall,
                                         color = Color.White.copy(alpha = 0.92f),
                                         textAlign = TextAlign.Start
@@ -548,7 +598,7 @@ fun CallOverlayScreen(
                             contentAlignment = Alignment.Center,
                             modifier = Modifier.size(236.dp)
                         ) {
-                            if (isIncomingRinging || (!isConnected && !isFailed)) {
+                            if ((isIncomingRinging || (!isConnected && !isFailed)) && !isTerminal) {
                                 listOf(
                                     ringScale1 to ringAlpha1,
                                     ringScale2 to ringAlpha2,
@@ -613,11 +663,11 @@ fun CallOverlayScreen(
                         text = statusText,
                         style = MaterialTheme.typography.titleSmall,
                         color = when {
-                            isFailed -> PulseCoral
+                            isDeclined || isMissed || isFailed -> PulseCoral
                             isConnected -> PulseEmerald
                             else -> Color.White.copy(alpha = 0.85f)
                         },
-                        fontWeight = if (isConnected) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (isConnected || isTerminal) FontWeight.SemiBold else FontWeight.Normal,
                         textAlign = TextAlign.Center
                     )
                 }
@@ -679,7 +729,7 @@ fun CallOverlayScreen(
                                     .scale(avatarBreathScale)
                             ) {
                                 IconButton(
-                                    onClick = onAccept,
+                                    onClick = ::triggerAnswerWithPermissions,
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .testTag("call_accept_button")
@@ -787,7 +837,7 @@ fun CallOverlayScreen(
                                 }
                                 Spacer(modifier = Modifier.height(6.dp))
                                 Text(
-                                    text = "End",
+                                    text = if (isFailed || isTerminal) "Close" else "End",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = PulseCoral,
                                     fontWeight = FontWeight.SemiBold,

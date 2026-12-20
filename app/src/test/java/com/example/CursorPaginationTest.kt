@@ -123,4 +123,94 @@ class CursorPaginationTest {
 
         assertEquals(listOf("p1"), updatedOlder.map { it.id })
     }
+
+    @Test
+    fun mergeMessages_deduplicatesDuplicateCallLogRowsWithSameCallId() {
+        val olderMissed = ChatMessage(
+            id = "legacy_row_1",
+            chatId = "chat_1",
+            senderId = "alice",
+            text = "Missed voice call",
+            messageType = "call",
+            callType = "voice",
+            callStatus = "missed",
+            callId = "call_abc",
+            createdAt = Timestamp(Date(1000L)),
+            updatedAt = Timestamp(Date(1000L))
+        )
+        val declinedDeterministic = ChatMessage(
+            id = "callmsg_call_abc",
+            chatId = "chat_1",
+            senderId = "bob",
+            text = "Declined voice call",
+            messageType = "call",
+            callType = "voice",
+            callStatus = "declined",
+            callId = "call_abc",
+            createdAt = Timestamp(Date(1050L)),
+            updatedAt = Timestamp(Date(1050L))
+        )
+        val retryDeclined = ChatMessage(
+            id = "callmsg_call_def",
+            chatId = "chat_1",
+            senderId = "bob",
+            text = "Declined voice call",
+            messageType = "call",
+            callType = "voice",
+            callStatus = "declined",
+            callId = "call_def",
+            createdAt = Timestamp(Date(5000L)),
+            updatedAt = Timestamp(Date(5000L))
+        )
+
+        val merged = CursorPaginationMerger.mergeMessages(
+            head = listOf(declinedDeterministic, retryDeclined),
+            older = listOf(olderMissed)
+        )
+
+        assertEquals(listOf("callmsg_call_abc", "callmsg_call_def"), merged.map { it.id })
+        assertEquals("declined", merged[0].callStatus)
+        assertEquals("declined", merged[1].callStatus)
+    }
+
+    @Test
+    fun deduplicateCallMessages_preservesDistinctCallsWhileCollapsingSameCallId() {
+        val firstA = ChatMessage(
+            id = "callmsg_c1",
+            chatId = "chat_1",
+            senderId = "alice",
+            messageType = "call",
+            callType = "voice",
+            callStatus = "missed",
+            callId = "c1",
+            createdAt = Timestamp(Date(1000L))
+        )
+        val duplicateA = ChatMessage(
+            id = "random_c1_dup",
+            chatId = "chat_1",
+            senderId = "bob",
+            messageType = "call",
+            callType = "voice",
+            callStatus = "missed",
+            callId = "c1",
+            createdAt = Timestamp(Date(1020L))
+        )
+        val textMsg = message("m_between", 2000L, text = "Calling again")
+        val secondB = ChatMessage(
+            id = "callmsg_c2",
+            chatId = "chat_1",
+            senderId = "bob",
+            messageType = "call",
+            callType = "video",
+            callStatus = "ended",
+            callId = "c2",
+            createdAt = Timestamp(Date(3000L))
+        )
+
+        val result = CursorPaginationMerger.deduplicateCallMessages(
+            listOf(firstA, duplicateA, textMsg, secondB)
+        )
+
+        assertEquals(listOf("callmsg_c1", "m_between", "callmsg_c2"), result.map { it.id })
+    }
 }
