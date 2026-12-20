@@ -2,6 +2,7 @@ package com.example.ui.screens
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -74,7 +75,8 @@ fun UserProfileSheet(
     onMessageClick: () -> Unit,
     onCallClick: () -> Unit,
     onBlockClick: () -> Unit,
-    onReportSubmit: (String) -> Unit
+    onReportSubmit: (String) -> Unit,
+    onOpenPost: (FeedPost) -> Unit = {}
 ) {
     var showOverflow by remember { mutableStateOf(false) }
     var showBlockDialog by remember { mutableStateOf(false) }
@@ -333,11 +335,13 @@ fun UserProfileSheet(
                         rowPosts.forEach { post ->
                             PulseMediaImage(
                                 imageBase64 = post.imageBase64,
-                                contentDescription = post.caption,
+                                contentDescription = post.caption.ifBlank { "View post" },
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
+                                    .clickable { onOpenPost(post) }
+                                    .testTag("user_profile_post_${post.id}")
                             )
                         }
                         repeat(3 - rowPosts.size) {

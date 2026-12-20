@@ -131,6 +131,10 @@ data class ChatMessage(
     val audioBase64: String = "",
     val audioUrl: String = "",
     val audioDurationSec: Long = 0L,
+    val fileBase64: String = "",
+    val fileName: String = "",
+    val fileMimeType: String = "",
+    val fileSize: Long = 0L,
     val replyToId: String = "",
     val replyPreview: String = "",
     val statusReplyRef: String = "",
@@ -249,7 +253,14 @@ data class PostComment(
     val authorId: String = "",
     val authorName: String = "",
     val authorHandle: String = "",
+    val authorAvatarBase64: String = "",
     val text: String = "",
+    val replyToCommentId: String = "",
+    val replyToAuthorName: String = "",
+    val likesCount: Long = 0L,
+    val dislikesCount: Long = 0L,
+    val likedByUids: List<String> = emptyList(),
+    val dislikedByUids: List<String> = emptyList(),
     val discoverable: Boolean = true,
     @ServerTimestamp val createdAt: Timestamp? = null
 )
@@ -276,4 +287,18 @@ data class StatusStory(
     val expiresAtMs: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
+)
+
+@Keep
+@IgnoreExtraProperties
+data class CallHistoryBackup(
+    @DocumentId val id: String = "",
+    val userId: String = "",
+    val format: String = "csv",
+    val scope: String = "all",
+    val fileName: String = "",
+    val recordCount: Long = 0L,
+    val sizeBytes: Long = 0L,
+    val payload: String = "",
+    @ServerTimestamp val createdAt: Timestamp? = null
 )

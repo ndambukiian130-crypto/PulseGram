@@ -10,6 +10,6 @@
     <string name="typing_label">typing...</string>
     <string name="no_chats_title">No conversations yet</string>
     <string name="no_posts_title">Your feed is quiet</string>
-    <string name="default_notification_channel_id">pulsegram_messages</string>
+    <string name="default_notification_channel_id">messages</string>
     <string name="notification_channel_messages_name">Messages</string>
 </resources>

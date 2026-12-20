@@ -6,6 +6,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.net.Uri
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
@@ -55,6 +56,8 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.automirrored.filled.Forward
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Android
+import androidx.compose.material.icons.filled.AttachFile
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCopy
@@ -67,8 +70,10 @@ import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.InsertDriveFile
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Mic
+import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Palette
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PersonAdd
@@ -80,6 +85,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Videocam
 import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.Visibility
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
@@ -97,6 +103,7 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -126,11 +133,14 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.data.AttachmentReadResult
 import com.example.data.ChatMessage
 import com.example.data.ChatThemeConfig
 import com.example.data.ChatThread
+import com.example.data.FileAttachmentUtils
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.MediaBudget
 import com.example.data.PendingMessage
 import com.example.data.PublicProfile
 import com.example.data.VoicePlaybackState
@@ -168,6 +178,16 @@ fun ChatThreadScreen(
     onLoadMoreMessages: () -> Unit = {},
     onTextChanged: (String) -> Unit,
     onSendMessage: (text: String, imageBase64: String?, replyToId: String?, replyPreview: String?) -> Unit,
+    onSendFileMessage: (
+        fileBase64: String,
+        fileName: String,
+        fileMimeType: String,
+        fileSize: Long,
+        messageType: String,
+        caption: String,
+        replyToId: String?,
+        replyPreview: String?
+    ) -> Unit = { _, _, _, _, _, _, _, _ -> },
     onRetryPendingMessage: (PendingMessage) -> Unit = {},
     onDismissPendingMessage: (String) -> Unit = {},
     onStartVoiceRecording: (replyToId: String?, replyPreview: String?) -> Unit,
@@ -215,11 +235,19 @@ fun ChatThreadScreen(
     var showSearchBar by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var showSharedMediaSheet by remember { mutableStateOf(false) }
+    var showAttachmentSheet by remember { mutableStateOf(false) }
+    var oversizedAttachment by remember { mutableStateOf<Triple<Uri, String, Long>?>(null) }
 
     val filteredMessages = remember(messages, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) messages
-        else messages.filter { !it.deleted && (it.text.lowercase().contains(q) || it.senderName.lowercase().contains(q)) }
+        else messages.filter {
+            !it.deleted && (
+                it.text.lowercase().contains(q) ||
+                    it.senderName.lowercase().contains(q) ||
+                    it.fileName.lowercase().contains(q)
+                )
+        }
     }
     val lastOutgoingMessageId = remember(filteredMessages, currentUserId) {
         filteredMessages.lastOrNull {
@@ -231,7 +259,14 @@ fun ChatThreadScreen(
     }
     val canLoadMore = hasMoreMessages && searchQuery.isBlank()
     val sharedMedia = remember(messages) {
-        messages.filter { !it.deleted && (it.imageBase64.isNotBlank() || it.audioBase64.isNotBlank() || it.audioUrl.isNotBlank()) }
+        messages.filter {
+            !it.deleted && (
+                it.imageBase64.isNotBlank() ||
+                    it.audioBase64.isNotBlank() ||
+                    it.audioUrl.isNotBlank() ||
+                    it.fileBase64.isNotBlank()
+                )
+        }
     }
     val showJumpToBottom by remember {
         derivedStateOf {
@@ -342,6 +377,55 @@ fun ChatThreadScreen(
             }
         }
     }
+
+    fun handlePickedFileUri(uri: Uri?) {
+        if (uri == null) return
+        scope.launch {
+            isCompressingPhoto = true
+            val result = try {
+                FileAttachmentUtils.readAndValidateAttachment(context, uri)
+            } finally {
+                isCompressingPhoto = false
+            }
+            when (result) {
+                is AttachmentReadResult.Ready -> {
+                    val att = result.attachment
+                    onSendFileMessage(
+                        att.fileBase64,
+                        att.fileName,
+                        att.mimeType,
+                        att.fileSize,
+                        att.messageType,
+                        inputText,
+                        replyTarget?.id,
+                        replyTarget?.text?.ifBlank { att.fileName }
+                    )
+                    inputText = ""
+                    replyTarget = null
+                    showEmojiDrawer = false
+                }
+                is AttachmentReadResult.TooLarge -> {
+                    oversizedAttachment = Triple(uri, result.fileName, result.sizeBytes)
+                    onToast("File too large (${FileAttachmentUtils.formatFileSize(result.sizeBytes)}). Inline cap is ${FileAttachmentUtils.formatFileSize(result.maxBytes.toLong())}.")
+                }
+                is AttachmentReadResult.Error -> {
+                    onToast(result.message)
+                }
+            }
+        }
+    }
+
+    val videoPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri -> handlePickedFileUri(uri) }
+
+    val documentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> handlePickedFileUri(uri) }
+
+    val anyFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> handlePickedFileUri(uri) }
 
     var previousChatId by remember { mutableStateOf<String?>(null) }
     var previousNewestMessageId by remember { mutableStateOf<String?>(null) }
@@ -902,14 +986,12 @@ fun ChatThreadScreen(
                             )
                         }
                         IconButton(
-                            onClick = {
-                                photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                            },
+                            onClick = { showAttachmentSheet = true },
                             modifier = Modifier.testTag("chat_attach_photo_button")
                         ) {
                             Icon(
-                                imageVector = Icons.Filled.Image,
-                                contentDescription = "Attach photo",
+                                imageVector = Icons.Filled.AttachFile,
+                                contentDescription = "Attach photo, video, document, or file",
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
@@ -1142,6 +1224,10 @@ fun ChatThreadScreen(
                                 onCycleVoiceFilter = onCycleVoiceFilter,
                                 onLongOrTapActions = { selectedMessageForActions = msg },
                                 onImageClick = { lightboxMessage = msg },
+                                onFileClick = {
+                                    FileAttachmentUtils.openOrShareFileMessage(context, msg)
+                                        .onFailure { onToast(it.localizedMessage ?: "Unable to open attachment") }
+                                },
                                 onSenderAvatarClick = {
                                     if (msg.senderId != currentUserId) {
                                         senderProfile?.let(onOpenUserProfile)
@@ -1459,6 +1545,115 @@ fun ChatThreadScreen(
             imageBase64 = pendingImageBase64.orEmpty(),
             caption = inputText.ifBlank { "Photo preview (compressed)" },
             onDismiss = { previewPendingPhoto = false }
+        )
+    }
+
+    if (showAttachmentSheet) {
+        ModalBottomSheet(
+            onDismissRequest = { showAttachmentSheet = false },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Share Attachment",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Inline photos auto-compress. Videos, docs, files & APKs must stay under ${FileAttachmentUtils.formatFileSize(MediaBudget.MAX_FILE_RAW_BYTES.toLong())} (350 KB Firestore cap).",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 10.dp)
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+                ListItem(
+                    headlineContent = { Text("Photo") },
+                    supportingContent = { Text("Auto-compressed image from gallery") },
+                    leadingContent = { Icon(Icons.Filled.Image, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                    modifier = Modifier
+                        .clickable {
+                            showAttachmentSheet = false
+                            photoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
+                        .testTag("attach_option_photo")
+                )
+                ListItem(
+                    headlineContent = { Text("Video") },
+                    supportingContent = { Text("Short clip under 180 KB inline") },
+                    leadingContent = { Icon(Icons.Filled.Videocam, contentDescription = null, tint = MaterialTheme.colorScheme.secondary) },
+                    modifier = Modifier
+                        .clickable {
+                            showAttachmentSheet = false
+                            videoPicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.VideoOnly))
+                        }
+                        .testTag("attach_option_video")
+                )
+                ListItem(
+                    headlineContent = { Text("Document") },
+                    supportingContent = { Text("PDF, Word, TXT, CSV, spreadsheets & slides") },
+                    leadingContent = { Icon(Icons.Filled.Description, contentDescription = null, tint = MaterialTheme.colorScheme.tertiary) },
+                    modifier = Modifier
+                        .clickable {
+                            showAttachmentSheet = false
+                            documentPicker.launch(
+                                arrayOf(
+                                    "application/pdf",
+                                    "text/*",
+                                    "application/msword",
+                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                    "application/vnd.ms-excel",
+                                    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                                    "application/vnd.ms-powerpoint",
+                                    "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+                                )
+                            )
+                        }
+                        .testTag("attach_option_document")
+                )
+                ListItem(
+                    headlineContent = { Text("File / APK") },
+                    supportingContent = { Text("Any file type including .apk packages") },
+                    leadingContent = { Icon(Icons.Filled.Android, contentDescription = null, tint = MaterialTheme.colorScheme.primary) },
+                    modifier = Modifier
+                        .clickable {
+                            showAttachmentSheet = false
+                            anyFilePicker.launch(arrayOf("*/*"))
+                        }
+                        .testTag("attach_option_file_apk")
+                )
+                Spacer(modifier = Modifier.height(18.dp))
+            }
+        }
+    }
+
+    oversizedAttachment?.let { (uri, fileName, sizeBytes) ->
+        AlertDialog(
+            onDismissRequest = { oversizedAttachment = null },
+            title = { Text("File Exceeds Inline Limit") },
+            text = {
+                Text(
+                    "\"$fileName\" (${FileAttachmentUtils.formatFileSize(sizeBytes)}) exceeds PulseGram's ${FileAttachmentUtils.formatFileSize(MediaBudget.MAX_FILE_RAW_BYTES.toLong())} inline attachment cap (to keep Firestore documents strictly under 350 KB).\n\nYou can share this file directly via another app instead."
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        oversizedAttachment = null
+                        FileAttachmentUtils.shareExternalUri(context, uri, fileName)
+                    }
+                ) {
+                    Text("Share Externally")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { oversizedAttachment = null }) {
+                    Text("Cancel")
+                }
+            }
         )
     }
 }
@@ -1909,6 +2104,7 @@ private fun MessageBubble(
     onCycleVoiceFilter: () -> Unit = {},
     onLongOrTapActions: () -> Unit,
     onImageClick: () -> Unit,
+    onFileClick: () -> Unit = {},
     onSenderAvatarClick: () -> Unit = {}
 ) {
     val pulseColors = LocalPulseColors.current
@@ -1916,6 +2112,7 @@ private fun MessageBubble(
     val resolvedAccent = accentColor ?: MaterialTheme.colorScheme.primary
     val hasMedia = !message.deleted && message.imageBase64.isNotBlank()
     val hasAudio = !message.deleted && (message.audioBase64.isNotBlank() || message.audioUrl.isNotBlank())
+    val hasFile = !message.deleted && message.fileBase64.isNotBlank()
 
     val density = LocalDensity.current
     val initialOffsetPx = remember(isMe) {
@@ -2068,6 +2265,76 @@ private fun MessageBubble(
                                 .clip(RoundedCornerShape(12.dp))
                                 .clickable { onImageClick() }
                         )
+                        if (message.text.isNotBlank()) {
+                            Spacer(modifier = Modifier.height(6.dp))
+                        }
+                    }
+                    if (hasFile) {
+                        val fileTypeIcon = when (message.messageType) {
+                            "video" -> Icons.Filled.Videocam
+                            "apk" -> Icons.Filled.Android
+                            "document" -> Icons.Filled.Description
+                            else -> Icons.Filled.InsertDriveFile
+                        }
+                        val typeBadge = when (message.messageType) {
+                            "video" -> "VIDEO"
+                            "apk" -> "APK"
+                            "document" -> "DOC"
+                            else -> "FILE"
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.background.copy(alpha = 0.28f),
+                            border = BorderStroke(1.dp, resolvedAccent.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .widthIn(min = 210.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { onFileClick() }
+                                .testTag("file_attachment_${message.id}")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Surface(
+                                    shape = CircleShape,
+                                    color = resolvedAccent.copy(alpha = 0.2f),
+                                    modifier = Modifier.size(40.dp)
+                                ) {
+                                    Box(contentAlignment = Alignment.Center) {
+                                        Icon(
+                                            imageVector = fileTypeIcon,
+                                            contentDescription = typeBadge,
+                                            tint = resolvedAccent,
+                                            modifier = Modifier.size(22.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = message.fileName.ifBlank { "Attachment" },
+                                        style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$typeBadge • ${FileAttachmentUtils.formatFileSize(message.fileSize)}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Icon(
+                                    imageVector = Icons.Filled.OpenInNew,
+                                    contentDescription = "Open or share attachment",
+                                    tint = resolvedAccent,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
                         if (message.text.isNotBlank()) {
                             Spacer(modifier = Modifier.height(6.dp))
                         }
@@ -2471,7 +2738,9 @@ private fun SharedMediaBottomSheet(
     onImageClick: (ChatMessage) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val context = LocalContext.current
     val photos = remember(mediaMessages) { mediaMessages.filter { it.imageBase64.isNotBlank() } }
+    val files = remember(mediaMessages) { mediaMessages.filter { it.fileBase64.isNotBlank() } }
     val voiceNotes = remember(mediaMessages) { mediaMessages.filter { it.audioBase64.isNotBlank() || it.audioUrl.isNotBlank() } }
 
     ModalBottomSheet(
@@ -2492,14 +2761,48 @@ private fun SharedMediaBottomSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
             Spacer(modifier = Modifier.height(12.dp))
 
-            if (photos.isEmpty() && voiceNotes.isEmpty()) {
+            if (photos.isEmpty() && voiceNotes.isEmpty() && files.isEmpty()) {
                 Text(
-                    text = "No shared photos or voice notes loaded in this chat yet.",
+                    text = "No shared media, files, or voice notes loaded in this chat yet.",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     modifier = Modifier.padding(vertical = 24.dp)
                 )
             } else {
+                if (files.isNotEmpty()) {
+                    Text(
+                        text = "FILES & VIDEOS (${files.size})",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    files.take(6).forEach { msg ->
+                        ListItem(
+                            headlineContent = {
+                                Text(msg.fileName.ifBlank { "Attachment" }, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            },
+                            supportingContent = {
+                                Text("${msg.messageType.uppercase(Locale.getDefault())} • ${FileAttachmentUtils.formatFileSize(msg.fileSize)}")
+                            },
+                            leadingContent = {
+                                Icon(
+                                    imageVector = when (msg.messageType) {
+                                        "video" -> Icons.Filled.Videocam
+                                        "apk" -> Icons.Filled.Android
+                                        "document" -> Icons.Filled.Description
+                                        else -> Icons.Filled.InsertDriveFile
+                                    },
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary
+                                )
+                            },
+                            modifier = Modifier.clickable {
+                                FileAttachmentUtils.openOrShareFileMessage(context, msg)
+                            }
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                }
                 if (photos.isNotEmpty()) {
                     Text(
                         text = "PHOTOS (${photos.size})",

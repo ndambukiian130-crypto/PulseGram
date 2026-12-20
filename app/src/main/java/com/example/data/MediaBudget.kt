@@ -30,6 +30,10 @@ object MediaBudget {
     const val MAX_POST_IMAGE_BASE64_CHARS = 240_000
     val MAX_POST_IMAGE_RAW_BYTES = maxRawBytesForBase64(MAX_POST_IMAGE_BASE64_CHARS) // 180,000 B
 
+    /** Inline files (video clips, documents, generic files, small APKs) capped strictly below 350 KB. */
+    const val MAX_FILE_BASE64_CHARS = 240_000
+    val MAX_FILE_RAW_BYTES = maxRawBytesForBase64(MAX_FILE_BASE64_CHARS) // 180,000 B
+
     /** Voice notes use AAC-LC 16 kHz mono @ 22 kbps (~2.75 KB/s -> full 60s ≈ 168 KB raw ≈ 224 KB Base64). */
     const val MAX_VOICE_BASE64_CHARS = 240_000
     val MAX_VOICE_RAW_BYTES = maxRawBytesForBase64(MAX_VOICE_BASE64_CHARS) // 180,000 B

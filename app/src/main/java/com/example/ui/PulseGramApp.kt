@@ -3,6 +3,7 @@ package com.example.ui
 import android.Manifest
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
@@ -42,29 +43,41 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
+import androidx.compose.material.icons.automirrored.filled.Reply
+import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.outlined.Chat
 import androidx.compose.material.icons.filled.AutoAwesome
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Explore
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
 import androidx.compose.material.icons.outlined.AutoAwesome
+import androidx.compose.material.icons.outlined.Call
 import androidx.compose.material.icons.outlined.Explore
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Person
+import androidx.compose.material.icons.outlined.ThumbDown
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -102,7 +115,16 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.defaultMinSize
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.example.R
+import com.example.data.FeedPost
+import com.example.data.PostComment
 import com.example.data.PublicProfile
 import com.example.data.PulseGramRepository
 import com.example.data.ThemePreferences
@@ -111,11 +133,14 @@ import com.example.notifications.PulseNotificationHelper
 import com.example.ui.auth.AuthScreen
 import com.example.ui.auth.signOutUser
 import com.example.ui.components.PulseAvatar
+import com.example.ui.components.formatRelativeTimestamp
 import com.example.ui.screens.CallOverlayScreen
+import com.example.ui.screens.CallsTabScreen
 import com.example.ui.screens.ChatThreadScreen
 import com.example.ui.screens.ChatsTabScreen
 import com.example.ui.screens.CreateStatusModal
 import com.example.ui.screens.ExploreTabScreen
+import com.example.ui.screens.FeedPostCard
 import com.example.ui.screens.FeedTabScreen
 import com.example.ui.screens.FullScreenStatusViewer
 import com.example.ui.screens.ProfileTabScreen
@@ -139,6 +164,7 @@ enum class PulseTab(
     val unselectedIcon: ImageVector
 ) {
     CHATS("Chats", Icons.AutoMirrored.Filled.Chat, Icons.AutoMirrored.Outlined.Chat),
+    CALLS("Calls", Icons.Filled.Call, Icons.Outlined.Call),
     FEED("Feed", Icons.Filled.Home, Icons.Outlined.Home),
     STATUS("Status", Icons.Filled.AutoAwesome, Icons.Outlined.AutoAwesome),
     EXPLORE("Explore", Icons.Filled.Explore, Icons.Outlined.Explore),
@@ -154,7 +180,9 @@ private tailrec fun Context?.findFragmentActivity(): FragmentActivity? = when (t
 @Composable
 fun AppContent(
     pendingNotificationChatId: String? = null,
-    onPendingNotificationChatConsumed: () -> Unit = {}
+    onPendingNotificationChatConsumed: () -> Unit = {},
+    pendingIncomingCall: PulseNotificationHelper.IncomingCallIntentData? = null,
+    onPendingIncomingCallConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val themePreferences = remember(context) { ThemePreferences(context.applicationContext) }
@@ -180,19 +208,24 @@ fun AppContent(
                     currentUserId = uid,
                     themePreferences = themePreferences,
                     pendingNotificationChatId = pendingNotificationChatId,
-                    onPendingNotificationChatConsumed = onPendingNotificationChatConsumed
+                    onPendingNotificationChatConsumed = onPendingNotificationChatConsumed,
+                    pendingIncomingCall = pendingIncomingCall,
+                    onPendingIncomingCallConsumed = onPendingIncomingCallConsumed
                 )
             }
         }
     }
 }
 
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun PulseGramMainHost(
     currentUserId: String,
     themePreferences: ThemePreferences,
     pendingNotificationChatId: String? = null,
-    onPendingNotificationChatConsumed: () -> Unit = {}
+    onPendingNotificationChatConsumed: () -> Unit = {},
+    pendingIncomingCall: PulseNotificationHelper.IncomingCallIntentData? = null,
+    onPendingIncomingCallConsumed: () -> Unit = {}
 ) {
     val viewModel: PulseGramViewModel = viewModel(
         key = currentUserId,
@@ -226,6 +259,7 @@ private fun PulseGramMainHost(
     val followersProfiles by viewModel.followersProfilesState.collectAsStateWithLifecycle()
     val followingProfiles by viewModel.followingProfilesState.collectAsStateWithLifecycle()
     val savedPostIds by viewModel.savedPostIdsState.collectAsStateWithLifecycle()
+    val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
     val chatsState by viewModel.chatsState.collectAsStateWithLifecycle()
     val postsState by viewModel.postsState.collectAsStateWithLifecycle()
     val statusesState by viewModel.statusesState.collectAsStateWithLifecycle()
@@ -235,6 +269,7 @@ private fun PulseGramMainHost(
     val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
     val ghostModeEnabled by viewModel.ghostModeEnabled.collectAsStateWithLifecycle()
     val biometricLockEnabled by viewModel.biometricLockEnabled.collectAsStateWithLifecycle()
+    val lastPushRelayStatus by viewModel.lastPushRelayStatus.collectAsStateWithLifecycle()
     val callRelayConfig by viewModel.callRelayConfig.collectAsStateWithLifecycle()
     val blockedUsers by viewModel.blockedUsersState.collectAsStateWithLifecycle()
     val hasMoreMessages by viewModel.hasMoreMessages.collectAsStateWithLifecycle()
@@ -257,6 +292,10 @@ private fun PulseGramMainHost(
     val isCallMuted by viewModel.isCallMuted.collectAsStateWithLifecycle()
     val isCallSpeakerOn by viewModel.isCallSpeakerOn.collectAsStateWithLifecycle()
     val hasRemoteVideo by viewModel.hasRemoteVideo.collectAsStateWithLifecycle()
+    val isCameraOff by viewModel.isCameraOff.collectAsStateWithLifecycle()
+    val isFrontCamera by viewModel.isFrontCamera.collectAsStateWithLifecycle()
+    val callHistory by viewModel.callHistoryState.collectAsStateWithLifecycle()
+    val callBackups by viewModel.callBackupsState.collectAsStateWithLifecycle()
     val inAppBanner by viewModel.inAppBanner.collectAsStateWithLifecycle()
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -288,6 +327,15 @@ private fun PulseGramMainHost(
         }
         lockCheckedOnLaunch = true
         requestNotificationPermissionIfNeeded()
+    }
+
+    LaunchedEffect(currentUserId) {
+        if (currentUserId.isBlank()) return@LaunchedEffect
+        val pendingToken = PulseNotificationHelper.readPendingTokenLocal(context)
+        if (pendingToken.isNotBlank()) {
+            viewModel.saveFcmToken(pendingToken)
+            PulseNotificationHelper.clearPendingTokenLocal(context)
+        }
         FirebaseMessaging.getInstance().token
             .addOnSuccessListener { token ->
                 if (!token.isNullOrBlank()) {
@@ -328,6 +376,8 @@ private fun PulseGramMainHost(
     var showCreateStatusModal by remember { mutableStateOf(false) }
     var viewerAuthorId by remember { mutableStateOf<String?>(null) }
     var inspectedUserProfile by remember { mutableStateOf<PublicProfile?>(null) }
+    var inspectedPost by remember { mutableStateOf<FeedPost?>(null) }
+    var sharedCommentsPost by remember { mutableStateOf<FeedPost?>(null) }
     var pendingProfileCallPeer by remember { mutableStateOf<PublicProfile?>(null) }
 
     val profileCallAudioLauncher = rememberLauncherForActivityResult(
@@ -401,6 +451,13 @@ private fun PulseGramMainHost(
         onPendingNotificationChatConsumed()
     }
 
+    LaunchedEffect(pendingIncomingCall, lockCheckedOnLaunch, isAppLocked, biometricLockEnabled) {
+        val callData = pendingIncomingCall ?: return@LaunchedEffect
+        if (!lockCheckedOnLaunch || (isAppLocked && biometricLockEnabled)) return@LaunchedEffect
+        viewModel.handleIncomingCallIntent(callData.callId, callData.action)
+        onPendingIncomingCallConsumed()
+    }
+
     LaunchedEffect(openChat?.id, activeMessages, ghostModeEnabled) {
         val chat = openChat ?: return@LaunchedEffect
         viewModel.syncChatOpenedReceipts(chat, activeMessages)
@@ -425,6 +482,19 @@ private fun PulseGramMainHost(
                 onTextChanged = { text -> viewModel.onComposerTextChanged(openChat.id, text) },
                 onSendMessage = { text, imgB64, replyId, replyPreview ->
                     viewModel.sendMessage(openChat, text, imgB64, replyId, replyPreview)
+                },
+                onSendFileMessage = { fileB64, fileName, mimeType, fileSize, msgType, caption, replyId, replyPreview ->
+                    viewModel.sendFileMessage(
+                        chat = openChat,
+                        fileBase64 = fileB64,
+                        fileName = fileName,
+                        fileMimeType = mimeType,
+                        fileSize = fileSize,
+                        messageType = msgType,
+                        caption = caption,
+                        replyToId = replyId,
+                        replyPreview = replyPreview
+                    )
                 },
                 onRetryPendingMessage = { pending ->
                     viewModel.sendMessage(
@@ -468,6 +538,9 @@ private fun PulseGramMainHost(
             )
         } else {
             val unreadTotal = chats.sumOf { it.unreadBy[currentUserId] ?: 0L }.toInt()
+            val missedCallsCount = callHistory.count {
+                it.calleeId == currentUserId && it.status in setOf("missed", "declined", "failed")
+            }
             val unseenStatusAuthors = statuses
                 .filter { it.authorId != currentUserId && currentUserId !in it.viewerIds }
                 .map { it.authorId }
@@ -497,10 +570,19 @@ private fun PulseGramMainHost(
                                                 tab = tab,
                                                 selected = selected,
                                                 unreadChats = unreadTotal,
+                                                missedCalls = missedCallsCount,
                                                 unseenStories = unseenStatusAuthors
                                             )
                                         },
-                                        label = { Text(tab.label, maxLines = 1) },
+                                        label = {
+                                            Text(
+                                                text = tab.label,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        },
                                         modifier = Modifier.testTag("nav_tab_${tab.name.lowercase()}")
                                     )
                                 }
@@ -528,6 +610,7 @@ private fun PulseGramMainHost(
                                                 tab = tab,
                                                 selected = selected,
                                                 unreadChats = unreadTotal,
+                                                missedCalls = missedCallsCount,
                                                 unseenStories = unseenStatusAuthors
                                             )
                                         },
@@ -610,6 +693,24 @@ private fun PulseGramMainHost(
                                             onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId }
                                         )
 
+                                        PulseTab.CALLS -> CallsTabScreen(
+                                            calls = callHistory,
+                                            directory = directory,
+                                            cloudBackups = callBackups,
+                                            currentUserId = currentUserId,
+                                            userEmail = privateUser?.email.orEmpty(),
+                                            ghostModeEnabled = ghostModeEnabled,
+                                            onToggleGhostMode = { viewModel.toggleGhostMode(it) },
+                                            onStartCall = { peer, isVideo -> viewModel.startCall(peer, isVideo) },
+                                            onOpenUserProfile = { peer -> inspectedUserProfile = peer },
+                                            onDeleteCallRecord = { callId -> viewModel.deleteCallRecord(callId) },
+                                            onUploadCloudBackup = { format, scope, fileName, recordCount, payload, onDone ->
+                                                viewModel.uploadCallBackup(format, scope, fileName, recordCount, payload, onDone)
+                                            },
+                                            onDeleteCloudBackup = { backupId -> viewModel.deleteCallBackup(backupId) },
+                                            onToast = { viewModel.emitToast(it) }
+                                        )
+
                                         PulseTab.FEED -> FeedTabScreen(
                                             myProfile = myPublicProfile,
                                             posts = posts,
@@ -625,8 +726,11 @@ private fun PulseGramMainHost(
                                             onDeletePost = { postId -> viewModel.deletePost(postId) },
                                             onOpenComments = { viewModel.openComments(it.id) },
                                             onCloseComments = { viewModel.closeComments() },
-                                            onSubmitComment = { post, text, onDone ->
-                                                viewModel.addComment(post, text, onDone)
+                                            onSubmitComment = { post, text, replyId, replyAuthor, onDone ->
+                                                viewModel.addComment(post, text, replyId, replyAuthor, onDone)
+                                            },
+                                            onVoteComment = { post, comment, isLike ->
+                                                viewModel.voteComment(post, comment, isLike)
                                             },
                                             onCreatePost = { caption, location, b64, onDone ->
                                                 viewModel.createPost(caption, location, b64, onDone)
@@ -667,6 +771,10 @@ private fun PulseGramMainHost(
                                             onToggleSave = { post, saved -> viewModel.toggleSave(post.id, saved) },
                                             onDeletePost = { postId -> viewModel.deletePost(postId) },
                                             onOpenUserProfile = { peer -> inspectedUserProfile = peer },
+                                            onOpenComments = { post ->
+                                                sharedCommentsPost = post
+                                                viewModel.openComments(post.id)
+                                            },
                                             hasMorePosts = hasMorePosts,
                                             isLoadingMorePosts = isLoadingMorePosts,
                                             onLoadMorePosts = { viewModel.loadMorePosts() }
@@ -676,7 +784,9 @@ private fun PulseGramMainHost(
                                             privateUser = privateUser,
                                             myProfile = myPublicProfile,
                                             posts = posts,
+                                            savedPosts = savedPosts,
                                             savedPostIds = savedPostIds,
+                                            onOpenPost = { post -> inspectedPost = post },
                                             followersProfiles = followersProfiles,
                                             followingProfiles = followingProfiles,
                                             followingIds = followingIds,
@@ -686,6 +796,13 @@ private fun PulseGramMainHost(
                                             isDarkTheme = isDarkTheme,
                                             ghostModeEnabled = ghostModeEnabled,
                                             biometricLockEnabled = biometricLockEnabled,
+                                            lastPushRelayStatus = lastPushRelayStatus,
+                                            onRefreshAndVerifyFcmToken = { freshToken ->
+                                                viewModel.refreshAndVerifyFcmToken(freshToken)
+                                            },
+                                            onPingPushRelay = { token ->
+                                                viewModel.pingPushRelay(token)
+                                            },
                                             onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                             onToggleGhostMode = { viewModel.toggleGhostMode(it) },
                                             onToggleBiometricLock = { viewModel.toggleBiometricLock(it) },
@@ -805,10 +922,13 @@ private fun PulseGramMainHost(
                 isMuted = isCallMuted,
                 isSpeakerOn = isCallSpeakerOn,
                 hasRemoteVideo = hasRemoteVideo,
+                isCameraOff = isCameraOff,
+                isFrontCamera = isFrontCamera,
                 onAccept = { viewModel.acceptIncomingCall(call) },
                 onDeclineOrEnd = { viewModel.declineOrEndCall(call) },
                 onToggleMute = { viewModel.toggleCallMute() },
                 onToggleSpeaker = { viewModel.toggleCallSpeaker() },
+                onToggleCamera = { viewModel.toggleCallCamera() },
                 onSwitchCamera = { viewModel.switchCallCamera() }
             )
         }
@@ -893,8 +1013,362 @@ private fun PulseGramMainHost(
                 viewModel.submitReport("user", freshTarget.userId, reason) {
                     inspectedUserProfile = null
                 }
+            },
+            onOpenPost = { post ->
+                inspectedUserProfile = null
+                inspectedPost = post
             }
         )
+    }
+
+    inspectedPost?.let { targetPost ->
+        val latestPost = posts.firstOrNull { it.id == targetPost.id }
+            ?: savedPosts.firstOrNull { it.id == targetPost.id }
+            ?: targetPost
+        val directoryById = remember(directory, myPublicProfile, currentUserId) {
+            buildMap {
+                directory.forEach { put(it.userId, it) }
+                if (myPublicProfile != null) put(currentUserId, myPublicProfile)
+            }
+        }
+        val isLiked = currentUserId in latestPost.likedByUids
+        val isSaved = latestPost.id in savedPostIds
+        Dialog(
+            onDismissRequest = { inspectedPost = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Surface(
+                color = MaterialTheme.colorScheme.surface,
+                shape = MaterialTheme.shapes.large,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .widthIn(max = 520.dp)
+                    .padding(16.dp)
+            ) {
+                Column {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 6.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "@${latestPost.authorHandle}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface
+                        )
+                        IconButton(onClick = { inspectedPost = null }) {
+                            Icon(Icons.Filled.Close, contentDescription = "Close post viewer")
+                        }
+                    }
+                    FeedPostCard(
+                        post = latestPost,
+                        authorAvatarBase64 = directoryById[latestPost.authorId]?.avatarBase64?.ifBlank { latestPost.authorAvatarBase64 }
+                            ?: latestPost.authorAvatarBase64,
+                        isLiked = isLiked,
+                        isSaved = isSaved,
+                        isOwnPost = latestPost.authorId == currentUserId,
+                        onLikeClick = { viewModel.toggleLike(latestPost) },
+                        onDoubleTapLike = { if (!isLiked) viewModel.toggleLike(latestPost) },
+                        onCommentClick = {
+                            inspectedPost = null
+                            sharedCommentsPost = latestPost
+                            viewModel.openComments(latestPost.id)
+                        },
+                        onSaveClick = { viewModel.toggleSave(latestPost.id, isSaved) },
+                        onDeleteClick = {
+                            viewModel.deletePost(latestPost.id)
+                            inspectedPost = null
+                        },
+                        onShareClick = {
+                            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, "@${latestPost.authorHandle} on PulseGram: ${latestPost.caption}")
+                            }
+                            context.startActivity(Intent.createChooser(shareIntent, "Share post"))
+                        },
+                        onAuthorClick = {
+                            if (latestPost.authorId != currentUserId) {
+                                val targetProfile = directoryById[latestPost.authorId] ?: PublicProfile(
+                                    userId = latestPost.authorId,
+                                    displayName = latestPost.authorName,
+                                    username = latestPost.authorHandle,
+                                    avatarBase64 = latestPost.authorAvatarBase64
+                                )
+                                inspectedPost = null
+                                inspectedUserProfile = targetProfile
+                            }
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    sharedCommentsPost?.let { post ->
+        val directoryById = remember(directory, myPublicProfile, currentUserId) {
+            buildMap {
+                directory.forEach { put(it.userId, it) }
+                if (myPublicProfile != null) put(currentUserId, myPublicProfile)
+            }
+        }
+        ModalBottomSheet(
+            onDismissRequest = {
+                sharedCommentsPost = null
+                viewModel.closeComments()
+            },
+            containerColor = MaterialTheme.colorScheme.surface
+        ) {
+            var commentInput by remember { mutableStateOf("") }
+            var replyingToComment by remember { mutableStateOf<PostComment?>(null) }
+
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .imePadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = "Comments",
+                    style = MaterialTheme.typography.titleLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(300.dp),
+                    contentPadding = PaddingValues(vertical = 10.dp),
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                ) {
+                    if (activeComments.isEmpty()) {
+                        item(key = "shared_no_comments") {
+                            Text(
+                                text = "Be the first to leave a comment.",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 24.dp)
+                            )
+                        }
+                    } else {
+                        val orderedComments = buildList {
+                            val childrenByParent = activeComments
+                                .filter { it.replyToCommentId.isNotBlank() }
+                                .groupBy { it.replyToCommentId }
+                            val emitted = mutableSetOf<String>()
+                            fun appendWithReplies(comment: PostComment, depth: Int) {
+                                if (!emitted.add(comment.id)) return
+                                add(comment to depth)
+                                childrenByParent[comment.id].orEmpty().forEach { child ->
+                                    appendWithReplies(child, (depth + 1).coerceAtMost(2))
+                                }
+                            }
+                            activeComments.filter { it.replyToCommentId.isBlank() }.forEach { root ->
+                                appendWithReplies(root, 0)
+                            }
+                            activeComments.forEach { orphan ->
+                                appendWithReplies(orphan, if (orphan.replyToCommentId.isNotBlank()) 1 else 0)
+                            }
+                        }
+
+                        items(orderedComments, key = { it.first.id }) { (c, depth) ->
+                            val isCommentLiked = currentUserId in c.likedByUids
+                            val isCommentDisliked = currentUserId in c.dislikedByUids
+                            val commenterProfile = directoryById[c.authorId] ?: PublicProfile(
+                                userId = c.authorId,
+                                displayName = c.authorName,
+                                username = c.authorHandle,
+                                avatarBase64 = c.authorAvatarBase64
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = (depth * 28).dp),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                PulseAvatar(
+                                    name = c.authorName,
+                                    colorSeed = c.authorId,
+                                    avatarBase64 = directoryById[c.authorId]?.avatarBase64 ?: c.authorAvatarBase64,
+                                    size = if (depth > 0) 30.dp else 36.dp,
+                                    modifier = Modifier.clickable {
+                                        sharedCommentsPost = null
+                                        viewModel.closeComments()
+                                        inspectedUserProfile = commenterProfile
+                                    }
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "@${c.authorHandle}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.clickable {
+                                                sharedCommentsPost = null
+                                                viewModel.closeComments()
+                                                inspectedUserProfile = commenterProfile
+                                            }
+                                        )
+                                        Text(
+                                            text = formatRelativeTimestamp(c.createdAt),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+                                    if (c.replyToAuthorName.isNotBlank()) {
+                                        Text(
+                                            text = "Replying to @${c.replyToAuthorName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Text(
+                                        text = c.text,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                    Row(
+                                        modifier = Modifier.padding(top = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clickable { viewModel.voteComment(post, c, true) }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCommentLiked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                                                contentDescription = "Like comment",
+                                                tint = if (isCommentLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            if (c.likesCount > 0) {
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("${c.likesCount}", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clickable { viewModel.voteComment(post, c, false) }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isCommentDisliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
+                                                contentDescription = "Dislike comment",
+                                                tint = if (isCommentDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            if (c.dislikesCount > 0) {
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text("${c.dislikesCount}", style = MaterialTheme.typography.labelSmall)
+                                            }
+                                        }
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clickable { replyingToComment = c }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Reply,
+                                                contentDescription = "Reply",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Reply", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                replyingToComment?.let { replyTarget ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Replying to @${replyTarget.authorHandle}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            IconButton(
+                                onClick = { replyingToComment = null },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Cancel reply", modifier = Modifier.size(16.dp))
+                            }
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 16.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    OutlinedTextField(
+                        value = commentInput,
+                        onValueChange = { commentInput = it },
+                        placeholder = {
+                            Text(
+                                if (replyingToComment != null) "Reply to @${replyingToComment?.authorHandle}..."
+                                else "Add a comment..."
+                            )
+                        },
+                        singleLine = true,
+                        shape = RoundedCornerShape(22.dp),
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    IconButton(
+                        onClick = {
+                            if (commentInput.isNotBlank()) {
+                                viewModel.addComment(
+                                    post = post,
+                                    text = commentInput,
+                                    replyToCommentId = replyingToComment?.id.orEmpty(),
+                                    replyToAuthorName = replyingToComment?.authorHandle.orEmpty()
+                                ) {
+                                    commentInput = ""
+                                    replyingToComment = null
+                                }
+                            }
+                        },
+                        enabled = commentInput.isNotBlank()
+                    ) {
+                        Icon(
+                            Icons.AutoMirrored.Filled.Send,
+                            contentDescription = "Post comment",
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1053,12 +1527,18 @@ private fun TabIconWithBadge(
     tab: PulseTab,
     selected: Boolean,
     unreadChats: Int,
+    missedCalls: Int,
     unseenStories: Int
 ) {
     val icon = if (selected) tab.selectedIcon else tab.unselectedIcon
     when {
         tab == PulseTab.CHATS && unreadChats > 0 -> {
             BadgedBox(badge = { Badge { Text(unreadChats.toString()) } }) {
+                Icon(icon, contentDescription = tab.label)
+            }
+        }
+        tab == PulseTab.CALLS && missedCalls > 0 -> {
+            BadgedBox(badge = { Badge { Text(missedCalls.toString()) } }) {
                 Icon(icon, contentDescription = tab.label)
             }
         }

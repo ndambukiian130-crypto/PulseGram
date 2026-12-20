@@ -82,6 +82,7 @@ fun ExploreTabScreen(
     onToggleSave: (FeedPost, Boolean) -> Unit,
     onDeletePost: (String) -> Unit,
     onOpenUserProfile: (PublicProfile) -> Unit = {},
+    onOpenComments: (FeedPost) -> Unit = {},
     hasMorePosts: Boolean = false,
     isLoadingMorePosts: Boolean = false,
     onLoadMorePosts: () -> Unit = {}
@@ -450,7 +451,10 @@ fun ExploreTabScreen(
                             isOwnPost = latest.authorId == currentUserId,
                             onLikeClick = { onToggleLike(latest) },
                             onDoubleTapLike = { if (!isLiked) onToggleLike(latest) },
-                            onCommentClick = { selectedPost = null },
+                            onCommentClick = {
+                                selectedPost = null
+                                onOpenComments(latest)
+                            },
                             onSaveClick = { onToggleSave(latest, isSaved) },
                             onDeleteClick = {
                                 onDeletePost(latest.id)

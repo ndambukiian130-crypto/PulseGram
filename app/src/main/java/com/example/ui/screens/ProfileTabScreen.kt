@@ -47,16 +47,21 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.LightMode
+import android.content.Intent
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -100,8 +105,10 @@ import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.PrivateUser
 import com.example.data.PublicProfile
+import com.example.data.PulseGramRepository.PushTokenSyncReport
 import com.example.notifications.PulseNotificationHelper
 import com.example.notifications.PushRelayConfig
+import com.example.notifications.RelayPingResult
 import com.example.ui.components.GhostIcon
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
@@ -119,7 +126,9 @@ fun ProfileTabScreen(
     privateUser: PrivateUser?,
     myProfile: PublicProfile?,
     posts: List<FeedPost>,
+    savedPosts: List<FeedPost> = emptyList(),
     savedPostIds: Set<String>,
+    onOpenPost: (FeedPost) -> Unit = {},
     followersProfiles: List<PublicProfile>,
     followingProfiles: List<PublicProfile>,
     followingIds: Set<String>,
@@ -129,6 +138,13 @@ fun ProfileTabScreen(
     isDarkTheme: Boolean,
     ghostModeEnabled: Boolean,
     biometricLockEnabled: Boolean,
+    lastPushRelayStatus: String = "",
+    onRefreshAndVerifyFcmToken: suspend (String) -> PushTokenSyncReport = {
+        PushTokenSyncReport(localToken = it)
+    },
+    onPingPushRelay: suspend (String) -> RelayPingResult = {
+        RelayPingResult(success = false, errorMessage = "Diagnostics unavailable")
+    },
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleGhostMode: (Boolean) -> Unit,
     onToggleBiometricLock: (Boolean) -> Unit,
@@ -170,8 +186,11 @@ fun ProfileTabScreen(
         ?: privateUser?.bannerBase64 ?: ""
 
     val myPosts = remember(posts, currentUserId) { posts.filter { it.authorId == currentUserId } }
-    val savedPosts = remember(posts, savedPostIds) { posts.filter { it.id in savedPostIds } }
-    val activeList = if (selectedGridTab == 0) myPosts else savedPosts
+    val resolvedSavedPosts = remember(savedPosts, posts, savedPostIds) {
+        if (savedPosts.isNotEmpty()) savedPosts
+        else posts.filter { it.id in savedPostIds }
+    }
+    val activeList = if (selectedGridTab == 0) myPosts else resolvedSavedPosts
     val rows = remember(activeList) { activeList.chunked(3) }
 
     val bannerQuickPicker = rememberLauncherForActivityResult(
@@ -210,6 +229,9 @@ fun ProfileTabScreen(
             ghostModeEnabled = ghostModeEnabled,
             biometricLockEnabled = biometricLockEnabled,
             fcmToken = privateUser?.fcmToken ?: "",
+            lastPushRelayStatus = lastPushRelayStatus,
+            onRefreshAndVerifyFcmToken = onRefreshAndVerifyFcmToken,
+            onPingPushRelay = onPingPushRelay,
             blockedUsers = blockedUsers,
             callRelayConfig = callRelayConfig,
             onBack = { showSettingsScreen = false },
@@ -513,7 +535,7 @@ fun ProfileTabScreen(
                     Tab(
                         selected = selectedGridTab == 1,
                         onClick = { selectedGridTab = 1 },
-                        text = { Text("Saved (${savedPosts.size})") },
+                        text = { Text("Saved (${resolvedSavedPosts.size})") },
                         icon = { Icon(Icons.Filled.Bookmark, contentDescription = null) }
                     )
                 }
@@ -554,11 +576,13 @@ fun ProfileTabScreen(
                         rowItems.forEach { post ->
                             PulseMediaImage(
                                 imageBase64 = post.imageBase64,
-                                contentDescription = post.caption,
+                                contentDescription = post.caption.ifBlank { "Open post" },
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
+                                    .clickable { onOpenPost(post) }
+                                    .testTag("profile_post_${post.id}")
                             )
                         }
                         repeat(3 - rowItems.size) {
@@ -641,6 +665,9 @@ private fun ProfileSettingsScreen(
     ghostModeEnabled: Boolean,
     biometricLockEnabled: Boolean,
     fcmToken: String,
+    lastPushRelayStatus: String,
+    onRefreshAndVerifyFcmToken: suspend (String) -> PushTokenSyncReport,
+    onPingPushRelay: suspend (String) -> RelayPingResult,
     blockedUsers: List<BlockedUser>,
     callRelayConfig: CallRelayConfig,
     onBack: () -> Unit,
@@ -659,10 +686,18 @@ private fun ProfileSettingsScreen(
     var showBlockedSheet by remember { mutableStateOf(false) }
     var showTurnDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
+    var showNotificationSoundsScreen by remember { mutableStateOf(false) }
     val hasNotificationPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     } else {
         true
+    }
+
+    if (showNotificationSoundsScreen) {
+        NotificationSoundsScreen(
+            onNavigateBack = { showNotificationSoundsScreen = false }
+        )
+        return
     }
 
     Scaffold(
@@ -904,6 +939,48 @@ private fun ProfileSettingsScreen(
                             ) {
                                 Text("Test")
                             }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(6.dp))
+                    PushDiagnosticsPanel(
+                        hasNotificationPermission = hasNotificationPermission,
+                        cachedFcmToken = fcmToken,
+                        lastPushRelayStatus = lastPushRelayStatus,
+                        onRefreshAndVerifyToken = onRefreshAndVerifyFcmToken,
+                        onPingRelay = onPingPushRelay,
+                        onShowMessage = onShowMessage
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showNotificationSoundsScreen = true }
+                            .padding(vertical = 10.dp)
+                            .testTag("open_notification_sounds_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VolumeUp,
+                            contentDescription = "Notification sounds",
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Notification Sounds & Channels",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Preview & customize separate tones for messages, social alerts, voice & video calls",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
                         }
                     }
 

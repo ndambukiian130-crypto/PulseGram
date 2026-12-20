@@ -63,6 +63,12 @@ class WebRtcCallManager(context: Context) {
     private val _hasRemoteVideo = MutableStateFlow(false)
     val hasRemoteVideo: StateFlow<Boolean> = _hasRemoteVideo.asStateFlow()
 
+    private val _isCameraOff = MutableStateFlow(false)
+    val isCameraOff: StateFlow<Boolean> = _isCameraOff.asStateFlow()
+
+    private val _isFrontCamera = MutableStateFlow(true)
+    val isFrontCamera: StateFlow<Boolean> = _isFrontCamera.asStateFlow()
+
     private var factory: PeerConnectionFactory? = null
     private var peerConnection: PeerConnection? = null
     private var audioSource: AudioSource? = null
@@ -126,6 +132,8 @@ class WebRtcCallManager(context: Context) {
             "Using public STUN ICE servers (stun.l.google.com:19302)"
         }
         _isMuted.value = false
+        _isCameraOff.value = false
+        _isFrontCamera.value = true
         setSpeakerphone(isVideo)
 
         val pcFactory = ensureFactory()
@@ -387,8 +395,22 @@ class WebRtcCallManager(context: Context) {
         }
     }
 
+    fun toggleCameraEnabled() {
+        val nextOff = !_isCameraOff.value
+        _isCameraOff.value = nextOff
+        localVideoTrack?.setEnabled(!nextOff)
+    }
+
     fun switchCamera() {
-        videoCapturer?.switchCamera(null)
+        videoCapturer?.switchCamera(object : CameraVideoCapturer.CameraSwitchHandler {
+            override fun onCameraSwitchDone(isFrontFacing: Boolean) {
+                _isFrontCamera.value = isFrontFacing
+            }
+
+            override fun onCameraSwitchError(errorDescription: String?) {
+                Log.w(TAG, "Camera switch error: $errorDescription")
+            }
+        })
     }
 
     fun closeSession() {
@@ -396,6 +418,8 @@ class WebRtcCallManager(context: Context) {
         remoteDescriptionSet = false
         pendingRemoteIce.clear()
         _hasRemoteVideo.value = false
+        _isCameraOff.value = false
+        _isFrontCamera.value = true
         _icePhase.value = WebRtcIcePhase.IDLE
         _diagnosticNote.value = ""
 

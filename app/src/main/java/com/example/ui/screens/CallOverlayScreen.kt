@@ -1,10 +1,25 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -12,6 +27,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -23,8 +39,13 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.Hearing
+import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
+import androidx.compose.material.icons.filled.Videocam
+import androidx.compose.material.icons.filled.VideocamOff
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material.icons.filled.Warning
 import androidx.compose.material3.Icon
@@ -34,16 +55,27 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.CallSession
@@ -53,8 +85,11 @@ import com.example.ui.components.PulseAvatar
 import com.example.ui.theme.PulseCoral
 import com.example.ui.theme.PulseEmerald
 import com.example.ui.theme.PulseViolet
+import kotlinx.coroutines.delay
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
+import java.util.Locale
+import kotlin.math.roundToInt
 
 @Composable
 fun CallOverlayScreen(
@@ -66,10 +101,13 @@ fun CallOverlayScreen(
     isMuted: Boolean,
     isSpeakerOn: Boolean,
     hasRemoteVideo: Boolean,
+    isCameraOff: Boolean = false,
+    isFrontCamera: Boolean = true,
     onAccept: () -> Unit,
     onDeclineOrEnd: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleSpeaker: () -> Unit,
+    onToggleCamera: () -> Unit = {},
     onSwitchCamera: () -> Unit
 ) {
     BackHandler { onDeclineOrEnd() }
@@ -77,29 +115,209 @@ fun CallOverlayScreen(
     val isCaller = call.callerId == currentUserId
     val isIncomingRinging = !isCaller && call.status == "ringing"
     val isVideo = call.callType == "video"
+    val isConnected = icePhase == WebRtcIcePhase.CONNECTED
+    val isFailed = icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED || call.status == "failed"
+
     val peerName = if (isCaller) call.calleeName else call.callerName
     val peerAvatar = if (isCaller) call.calleeAvatarBase64 else call.callerAvatarBase64
     val peerId = if (isCaller) call.calleeId else call.callerId
 
-    val statusText = when {
-        icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED || call.status == "failed" ->
-            "P2P Connection Blocked (Symmetric NAT / TURN Needed)"
-        icePhase == WebRtcIcePhase.CONNECTED -> "Connected • P2P Encrypted"
-        isIncomingRinging -> if (isVideo) "Incoming Video Call..." else "Incoming Voice Call..."
-        call.status == "ringing" -> "Calling..."
-        icePhase == WebRtcIcePhase.CONNECTING || call.status == "connecting" -> "Connecting via STUN..."
-        else -> "Setting up call..."
+    var callDurationSec by remember(call.id) { mutableIntStateOf(0) }
+    var controlsVisible by remember(call.id) { mutableStateOf(true) }
+    var showDiagnostics by remember(call.id) { mutableStateOf(false) }
+
+    LaunchedEffect(isConnected, call.id) {
+        if (isConnected) {
+            while (true) {
+                delay(1000L)
+                callDurationSec++
+            }
+        }
     }
 
-    Box(
+    val formattedDuration = remember(callDurationSec) {
+        val mins = callDurationSec / 60
+        val secs = callDurationSec % 60
+        String.format(Locale.getDefault(), "%02d:%02d", mins, secs)
+    }
+
+    val statusText = when {
+        isFailed -> "Connection Blocked (NAT / TURN Needed)"
+        isConnected -> "Connected • $formattedDuration"
+        isIncomingRinging -> if (isVideo) "Incoming Video Call" else "Incoming Voice Call"
+        call.status == "ringing" -> "Ringing..."
+        icePhase == WebRtcIcePhase.CONNECTING || call.status == "connecting" -> "Connecting via WebRTC..."
+        else -> "Establishing peer link..."
+    }
+
+    val accentColor = when {
+        isFailed -> PulseCoral
+        isConnected -> PulseEmerald
+        isVideo -> PulseViolet
+        else -> Color(0xFF29B6F6)
+    }
+
+    val pulseTransition = rememberInfiniteTransition(label = "call_pulse")
+    val ringScale1 by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_scale_1"
+    )
+    val ringAlpha1 by pulseTransition.animateFloat(
+        initialValue = 0.5f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_alpha_1"
+    )
+    val ringScale2 by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_scale_2"
+    )
+    val ringAlpha2 by pulseTransition.animateFloat(
+        initialValue = 0.48f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 550, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_alpha_2"
+    )
+    val ringScale3 by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_scale_3"
+    )
+    val ringAlpha3 by pulseTransition.animateFloat(
+        initialValue = 0.44f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_alpha_3"
+    )
+    val ringScale4 by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.92f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 1650, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_scale_4"
+    )
+    val ringAlpha4 by pulseTransition.animateFloat(
+        initialValue = 0.4f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(2200, delayMillis = 1650, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "ring_alpha_4"
+    )
+    val avatarBreathScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.06f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1100, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "avatar_breath"
+    )
+    val auraAlpha by pulseTransition.animateFloat(
+        initialValue = 0.16f,
+        targetValue = 0.34f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1300, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "aura_alpha"
+    )
+    val answerHaloScale by pulseTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = 1.38f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1150, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "answer_halo_scale"
+    )
+    val answerHaloAlpha by pulseTransition.animateFloat(
+        initialValue = 0.55f,
+        targetValue = 0f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1150, easing = FastOutSlowInEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "answer_halo_alpha"
+    )
+
+    val density = LocalDensity.current
+
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(
                 Brush.verticalGradient(
-                    listOf(Color(0xFF0B141A), Color(0xFF13222C), Color(0xFF0B141A))
+                    listOf(
+                        Color(0xFF070E14),
+                        Color(0xFF101D28),
+                        Color(0xFF091118)
+                    )
                 )
             )
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) {
+                if (isVideo && hasRemoteVideo && !isIncomingRinging) {
+                    controlsVisible = !controlsVisible
+                }
+            }
     ) {
+        val maxWidthPx = with(density) { maxWidth.toPx() }
+        val maxHeightPx = with(density) { maxHeight.toPx() }
+        val pipWidthPx = with(density) { 112.dp.toPx() }
+        val pipHeightPx = with(density) { 158.dp.toPx() }
+        val pipMarginPx = with(density) { 16.dp.toPx() }
+
+        var pipOffsetX by remember { mutableStateOf((maxWidthPx - pipWidthPx - pipMarginPx).coerceAtLeast(0f)) }
+        var pipOffsetY by remember { mutableStateOf(with(density) { 78.dp.toPx() }) }
+
+        // Ambient radial aura behind avatar when remote video is not occupying screen
+        if (!isVideo || !hasRemoteVideo || isIncomingRinging) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.Center)
+                    .size(400.dp)
+                    .scale(if (isIncomingRinging || !isConnected && !isFailed) avatarBreathScale else 1f)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                accentColor.copy(alpha = if (isIncomingRinging) auraAlpha else 0.2f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+        }
+
+        // WebRTC Remote & Local Video Surfaces
         if (isVideo && !isIncomingRinging) {
             val context = LocalContext.current
             val remoteRenderer = remember {
@@ -113,20 +331,20 @@ fun CallOverlayScreen(
                 SurfaceViewRenderer(context).apply {
                     init(webRtcCallManager.eglBase.eglBaseContext, null)
                     setScalingType(RendererCommon.ScalingType.SCALE_ASPECT_FILL)
-                    setMirror(true)
+                    setMirror(isFrontCamera)
                     setZOrderMediaOverlay(true)
                     setEnableHardwareScaler(true)
                 }
+            }
+            LaunchedEffect(isFrontCamera) {
+                localRenderer.setMirror(isFrontCamera)
             }
             DisposableEffect(Unit) {
                 webRtcCallManager.attachRemoteRenderer(remoteRenderer)
                 webRtcCallManager.attachLocalRenderer(localRenderer)
                 onDispose {
-                    try {
-                        remoteRenderer.release()
-                        localRenderer.release()
-                    } catch (_: Exception) {
-                    }
+                    runCatching { remoteRenderer.release() }
+                    runCatching { localRenderer.release() }
                 }
             }
 
@@ -135,123 +353,282 @@ fun CallOverlayScreen(
                     factory = { remoteRenderer },
                     modifier = Modifier.fillMaxSize()
                 )
-            }
-
-            Surface(
-                shape = RoundedCornerShape(16.dp),
-                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.35f)),
-                modifier = Modifier
-                    .align(Alignment.TopEnd)
-                    .windowInsetsPadding(WindowInsets.safeDrawing)
-                    .padding(16.dp)
-                    .size(width = 104.dp, height = 148.dp)
-                    .clip(RoundedCornerShape(16.dp))
-            ) {
-                AndroidView(
-                    factory = { localRenderer },
-                    modifier = Modifier.fillMaxSize()
-                )
-            }
-        }
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .windowInsetsPadding(WindowInsets.safeDrawing)
-                .padding(horizontal = 24.dp, vertical = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.SpaceBetween
-        ) {
-            Column(
-                horizontalAlignment = Alignment.CenterHorizontally,
-                modifier = Modifier.padding(top = 28.dp)
-            ) {
-                Surface(
-                    shape = CircleShape,
-                    color = PulseViolet.copy(alpha = 0.2f),
-                    border = BorderStroke(1.dp, PulseViolet.copy(alpha = 0.45f))
-                ) {
-                    Text(
-                        text = if (isVideo) "WebRTC Video Call" else "WebRTC Voice Call",
-                        style = MaterialTheme.typography.labelLarge,
-                        color = Color.White,
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                if (!isVideo || !hasRemoteVideo || isIncomingRinging) {
-                    PulseAvatar(
-                        name = peerName.ifBlank { "Pulse User" },
-                        colorSeed = peerId,
-                        avatarBase64 = peerAvatar,
-                        size = 112.dp
-                    )
-                    Spacer(modifier = Modifier.height(18.dp))
-                }
-
-                Text(
-                    text = peerName.ifBlank { "Pulse User" },
-                    style = MaterialTheme.typography.headlineSmall,
-                    color = Color.White,
-                    fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
-                )
-                Spacer(modifier = Modifier.height(8.dp))
-                Text(
-                    text = statusText,
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = if (icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED) PulseCoral
-                    else if (icePhase == WebRtcIcePhase.CONNECTED) PulseEmerald
-                    else Color.White.copy(alpha = 0.8f),
-                    textAlign = TextAlign.Center
-                )
-
-                if (diagnosticNote.isNotBlank()) {
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED) {
-                            PulseCoral.copy(alpha = 0.2f)
-                        } else {
-                            Color.White.copy(alpha = 0.08f)
-                        },
-                        border = BorderStroke(
-                            1.dp,
-                            if (icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED) PulseCoral.copy(alpha = 0.6f)
-                            else Color.White.copy(alpha = 0.16f)
+                // Top and bottom subtle scrims for crisp text & control legibility over video
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(140.dp)
+                        .align(Alignment.TopCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent)
+                            )
                         )
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                )
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(180.dp)
+                        .align(Alignment.BottomCenter)
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(Color.Transparent, Color.Black.copy(alpha = 0.65f))
+                            )
+                        )
+                )
+            }
+
+            // Draggable Local Selfie PiP Card
+            Surface(
+                shape = RoundedCornerShape(18.dp),
+                color = Color(0xFF141E26),
+                border = BorderStroke(1.5.dp, Color.White.copy(alpha = 0.35f)),
+                shadowElevation = 8.dp,
+                modifier = Modifier
+                    .offset {
+                        IntOffset(
+                            x = pipOffsetX.coerceIn(pipMarginPx, (maxWidthPx - pipWidthPx - pipMarginPx).coerceAtLeast(pipMarginPx)).roundToInt(),
+                            y = pipOffsetY.coerceIn(pipMarginPx, (maxHeightPx - pipHeightPx - with(density) { 130.dp.toPx() }).coerceAtLeast(pipMarginPx)).roundToInt()
+                        )
+                    }
+                    .size(width = 112.dp, height = 158.dp)
+                    .pointerInput(maxWidthPx, maxHeightPx) {
+                        detectDragGestures { change, dragAmount ->
+                            change.consume()
+                            pipOffsetX += dragAmount.x
+                            pipOffsetY += dragAmount.y
+                        }
+                    }
+                    .clip(RoundedCornerShape(18.dp))
+                    .testTag("local_video_pip")
+            ) {
+                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                    if (!isCameraOff) {
+                        AndroidView(
+                            factory = { localRenderer },
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    } else {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            if (icePhase == WebRtcIcePhase.NAT_BLOCKED_FAILED) {
-                                Icon(
-                                    imageVector = Icons.Filled.Warning,
-                                    contentDescription = "Connection warning",
-                                    tint = PulseCoral,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                            }
+                            Icon(
+                                imageVector = Icons.Filled.VideocamOff,
+                                contentDescription = "Camera paused",
+                                tint = Color.White.copy(alpha = 0.7f),
+                                modifier = Modifier.size(28.dp)
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
                             Text(
-                                text = diagnosticNote,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = Color.White.copy(alpha = 0.9f),
-                                textAlign = TextAlign.Center
+                                text = "Camera off",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = Color.White.copy(alpha = 0.7f)
                             )
                         }
                     }
                 }
             }
+        }
 
+        // Foreground Call UI Layer
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .windowInsetsPadding(WindowInsets.safeDrawing)
+                .padding(horizontal = 20.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.SpaceBetween
+        ) {
+            // Top Header Pill + Peer Info
+            AnimatedVisibility(
+                visible = controlsVisible || !isVideo || !hasRemoteVideo || isIncomingRinging,
+                enter = fadeIn() + slideInVertically { -it / 3 },
+                exit = fadeOut() + slideOutVertically { -it / 3 }
+            ) {
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    // Status Bar Row
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.Black.copy(alpha = 0.4f),
+                            border = BorderStroke(1.dp, accentColor.copy(alpha = 0.55f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(8.dp)
+                                        .clip(CircleShape)
+                                        .background(accentColor)
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = "Encrypted",
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(13.dp)
+                                )
+                                Text(
+                                    text = if (isVideo) "WebRTC Video" else "WebRTC Voice",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+
+                        if (diagnosticNote.isNotBlank()) {
+                            IconButton(
+                                onClick = { showDiagnostics = !showDiagnostics },
+                                modifier = Modifier.testTag("call_diagnostics_toggle")
+                            ) {
+                                Icon(
+                                    imageVector = if (isFailed) Icons.Filled.Warning else Icons.Filled.Info,
+                                    contentDescription = "Call connection details",
+                                    tint = if (isFailed) PulseCoral else Color.White.copy(alpha = 0.85f)
+                                )
+                            }
+                        }
+                    }
+
+                    AnimatedVisibility(visible = showDiagnostics || isFailed) {
+                        if (diagnosticNote.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(14.dp),
+                                color = if (isFailed) PulseCoral.copy(alpha = 0.22f)
+                                else Color.Black.copy(alpha = 0.5f),
+                                border = BorderStroke(
+                                    1.dp,
+                                    if (isFailed) PulseCoral.copy(alpha = 0.6f)
+                                    else Color.White.copy(alpha = 0.18f)
+                                ),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 10.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    if (isFailed) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Warning,
+                                            contentDescription = null,
+                                            tint = PulseCoral,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                    }
+                                    Text(
+                                        text = diagnosticNote,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color.White.copy(alpha = 0.92f),
+                                        textAlign = TextAlign.Start
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(if (isVideo && hasRemoteVideo && !isIncomingRinging) 12.dp else 44.dp))
+
+                    if (!isVideo || !hasRemoteVideo || isIncomingRinging) {
+                        // Immersive multi-wave concentric ripple rings + breathing avatar halo
+                        Box(
+                            contentAlignment = Alignment.Center,
+                            modifier = Modifier.size(236.dp)
+                        ) {
+                            if (isIncomingRinging || (!isConnected && !isFailed)) {
+                                listOf(
+                                    ringScale1 to ringAlpha1,
+                                    ringScale2 to ringAlpha2,
+                                    ringScale3 to ringAlpha3,
+                                    ringScale4 to ringAlpha4
+                                ).forEach { (scaleVal, alphaVal) ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(124.dp)
+                                            .scale(scaleVal)
+                                            .clip(CircleShape)
+                                            .background(accentColor.copy(alpha = alphaVal * 0.45f))
+                                    )
+                                    Surface(
+                                        shape = CircleShape,
+                                        color = Color.Transparent,
+                                        border = BorderStroke(
+                                            width = 1.5.dp,
+                                            color = accentColor.copy(alpha = alphaVal)
+                                        ),
+                                        modifier = Modifier
+                                            .size(124.dp)
+                                            .scale(scaleVal)
+                                    ) {}
+                                }
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                border = BorderStroke(
+                                    width = if (isIncomingRinging) 3.dp else 2.5.dp,
+                                    color = accentColor.copy(alpha = if (isIncomingRinging) 0.9f else 0.65f)
+                                ),
+                                color = Color.Transparent,
+                                modifier = Modifier
+                                    .size(132.dp)
+                                    .scale(if (isIncomingRinging) avatarBreathScale else 1f)
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    PulseAvatar(
+                                        name = peerName.ifBlank { "Pulse User" },
+                                        colorSeed = peerId,
+                                        avatarBase64 = peerAvatar,
+                                        size = 118.dp
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(14.dp))
+                    }
+
+                    Text(
+                        text = peerName.ifBlank { "Pulse User" },
+                        style = MaterialTheme.typography.headlineMedium,
+                        color = Color.White,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        textAlign = TextAlign.Center
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = statusText,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = when {
+                            isFailed -> PulseCoral
+                            isConnected -> PulseEmerald
+                            else -> Color.White.copy(alpha = 0.85f)
+                        },
+                        fontWeight = if (isConnected) FontWeight.SemiBold else FontWeight.Normal,
+                        textAlign = TextAlign.Center
+                    )
+                }
+            }
+
+            // Bottom Action Bar
             if (isIncomingRinging) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(bottom = 18.dp),
+                        .padding(bottom = 26.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -259,7 +636,8 @@ fun CallOverlayScreen(
                         Surface(
                             shape = CircleShape,
                             color = PulseCoral,
-                            modifier = Modifier.size(68.dp)
+                            shadowElevation = 6.dp,
+                            modifier = Modifier.size(72.dp)
                         ) {
                             IconButton(
                                 onClick = onDeclineOrEnd,
@@ -271,113 +649,149 @@ fun CallOverlayScreen(
                                     imageVector = Icons.Filled.CallEnd,
                                     contentDescription = "Decline call",
                                     tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
+                                    modifier = Modifier.size(32.dp)
                                 )
                             }
                         }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Decline", color = Color.White, style = MaterialTheme.typography.labelMedium)
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = "Decline",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
                     }
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Surface(
-                            shape = CircleShape,
-                            color = PulseEmerald,
-                            modifier = Modifier.size(68.dp)
-                        ) {
-                            IconButton(
-                                onClick = onAccept,
+                        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(92.dp)) {
+                            Box(
                                 modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag("call_accept_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Call,
-                                    contentDescription = "Accept call",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(30.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(8.dp))
-                        Text("Accept", color = Color.White, style = MaterialTheme.typography.labelMedium)
-                    }
-                }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(28.dp),
-                    color = Color.Black.copy(alpha = 0.55f),
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 12.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 14.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isMuted) Color.White else Color.White.copy(alpha = 0.16f),
-                            modifier = Modifier.size(52.dp)
-                        ) {
-                            IconButton(onClick = onToggleMute, modifier = Modifier.fillMaxSize()) {
-                                Icon(
-                                    imageVector = if (isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
-                                    contentDescription = if (isMuted) "Unmute" else "Mute",
-                                    tint = if (isMuted) Color.Black else Color.White
-                                )
-                            }
-                        }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = if (isSpeakerOn) Color.White else Color.White.copy(alpha = 0.16f),
-                            modifier = Modifier.size(52.dp)
-                        ) {
-                            IconButton(onClick = onToggleSpeaker, modifier = Modifier.fillMaxSize()) {
-                                Icon(
-                                    imageVector = Icons.Filled.VolumeUp,
-                                    contentDescription = "Toggle speaker",
-                                    tint = if (isSpeakerOn) Color.Black else Color.White
-                                )
-                            }
-                        }
-
-                        if (isVideo) {
+                                    .size(72.dp)
+                                    .scale(answerHaloScale)
+                                    .clip(CircleShape)
+                                    .background(PulseEmerald.copy(alpha = answerHaloAlpha))
+                            )
                             Surface(
                                 shape = CircleShape,
-                                color = Color.White.copy(alpha = 0.16f),
-                                modifier = Modifier.size(52.dp)
+                                color = PulseEmerald,
+                                shadowElevation = 6.dp,
+                                modifier = Modifier
+                                    .size(72.dp)
+                                    .scale(avatarBreathScale)
                             ) {
-                                IconButton(onClick = onSwitchCamera, modifier = Modifier.fillMaxSize()) {
+                                IconButton(
+                                    onClick = onAccept,
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .testTag("call_accept_button")
+                                ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Cameraswitch,
-                                        contentDescription = "Switch camera",
-                                        tint = Color.White
+                                        imageVector = if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
+                                        contentDescription = "Accept call",
+                                        tint = Color.White,
+                                        modifier = Modifier.size(32.dp)
                                     )
                                 }
                             }
                         }
-
-                        Surface(
-                            shape = CircleShape,
-                            color = PulseCoral,
-                            modifier = Modifier.size(56.dp)
+                        Spacer(modifier = Modifier.height(6.dp))
+                        Text(
+                            text = "Answer",
+                            color = Color.White,
+                            style = MaterialTheme.typography.labelLarge
+                        )
+                    }
+                }
+            } else {
+                AnimatedVisibility(
+                    visible = controlsVisible || !isVideo || !hasRemoteVideo,
+                    enter = fadeIn() + slideInVertically { it / 2 },
+                    exit = fadeOut() + slideOutVertically { it / 2 }
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(30.dp),
+                        color = Color(0xFF0E171F).copy(alpha = 0.88f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.14f)),
+                        shadowElevation = 10.dp,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 14.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.Top
                         ) {
-                            IconButton(
-                                onClick = onDeclineOrEnd,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag("call_end_button")
+                            CallControlButton(
+                                icon = if (isMuted) Icons.Filled.MicOff else Icons.Filled.Mic,
+                                label = if (isMuted) "Muted" else "Mute",
+                                isActive = isMuted,
+                                contentDescription = if (isMuted) "Unmute microphone" else "Mute microphone",
+                                testTag = "call_mute_button",
+                                onClick = onToggleMute
+                            )
+
+                            CallControlButton(
+                                icon = if (isSpeakerOn) Icons.Filled.VolumeUp else Icons.Filled.Hearing,
+                                label = if (isSpeakerOn) "Speaker" else "Earpiece",
+                                isActive = isSpeakerOn,
+                                contentDescription = if (isSpeakerOn) "Switch to earpiece" else "Switch to speakerphone",
+                                testTag = "call_speaker_button",
+                                onClick = onToggleSpeaker
+                            )
+
+                            if (isVideo) {
+                                CallControlButton(
+                                    icon = if (isCameraOff) Icons.Filled.VideocamOff else Icons.Filled.Videocam,
+                                    label = if (isCameraOff) "Cam Off" else "Camera",
+                                    isActive = isCameraOff,
+                                    contentDescription = if (isCameraOff) "Turn camera on" else "Turn camera off",
+                                    testTag = "call_camera_toggle_button",
+                                    onClick = onToggleCamera
+                                )
+
+                                CallControlButton(
+                                    icon = Icons.Filled.Cameraswitch,
+                                    label = "Flip",
+                                    isActive = false,
+                                    contentDescription = "Switch front or rear camera",
+                                    testTag = "call_flip_camera_button",
+                                    onClick = onSwitchCamera
+                                )
+                            }
+
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.width(62.dp)
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.CallEnd,
-                                    contentDescription = "End call",
-                                    tint = Color.White
+                                Surface(
+                                    shape = CircleShape,
+                                    color = PulseCoral,
+                                    shadowElevation = 4.dp,
+                                    modifier = Modifier.size(54.dp)
+                                ) {
+                                    IconButton(
+                                        onClick = onDeclineOrEnd,
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .testTag("call_end_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.CallEnd,
+                                            contentDescription = "End call",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(26.dp)
+                                        )
+                                    }
+                                }
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = "End",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = PulseCoral,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -385,5 +799,51 @@ fun CallOverlayScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun CallControlButton(
+    icon: ImageVector,
+    label: String,
+    isActive: Boolean,
+    contentDescription: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        modifier = Modifier.width(62.dp)
+    ) {
+        Surface(
+            shape = CircleShape,
+            color = if (isActive) Color.White else Color.White.copy(alpha = 0.14f),
+            border = BorderStroke(
+                width = 1.dp,
+                color = if (isActive) Color.White else Color.White.copy(alpha = 0.18f)
+            ),
+            modifier = Modifier.size(54.dp)
+        ) {
+            IconButton(
+                onClick = onClick,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .testTag(testTag)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = contentDescription,
+                    tint = if (isActive) Color(0xFF0E171F) else Color.White,
+                    modifier = Modifier.size(24.dp)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelSmall,
+            color = if (isActive) Color.White else Color.White.copy(alpha = 0.78f),
+            maxLines = 1
+        )
     }
 }

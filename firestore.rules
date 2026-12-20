@@ -85,6 +85,17 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    function isValidCallBackup(data) {
+      return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
+             data.format in ['csv', 'json'] &&
+             data.scope in ['all', 'filtered'] &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 120 &&
+             data.recordCount is int && data.recordCount >= 0 && data.recordCount <= 500 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 340000 &&
+             data.payload is string && data.payload.size() <= 340000 &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
+    }
+
     function isValidChatThread(data) {
       return data.isGroup is bool &&
              (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 80)) &&
@@ -116,6 +127,10 @@ service cloud.firestore {
              (!('audioBase64' in data) || (data.audioBase64 is string && data.audioBase64.size() <= 360000)) &&
              (!('audioUrl' in data) || (data.audioUrl is string && data.audioUrl.size() <= 500)) &&
              (!('audioDurationSec' in data) || (data.audioDurationSec is int && data.audioDurationSec >= 0 && data.audioDurationSec <= 180)) &&
+             (!('fileBase64' in data) || (data.fileBase64 is string && data.fileBase64.size() <= 350000)) &&
+             (!('fileName' in data) || (data.fileName is string && data.fileName.size() <= 160)) &&
+             (!('fileMimeType' in data) || (data.fileMimeType is string && data.fileMimeType.size() <= 100)) &&
+             (!('fileSize' in data) || (data.fileSize is int && data.fileSize >= 0)) &&
              (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
              (!('replyPreview' in data) || (data.replyPreview is string && data.replyPreview.size() <= 240)) &&
              (!('statusReplyRef' in data) || (data.statusReplyRef is string && data.statusReplyRef.size() <= 140)) &&
@@ -123,7 +138,7 @@ service cloud.firestore {
              (!('reactions' in data) || data.reactions is map) &&
              (!('seenBy' in data) || data.seenBy is map) &&
              (!('forwarded' in data) || data.forwarded is bool) &&
-             (!('messageType' in data) || data.messageType in ['text', 'call']) &&
+             (!('messageType' in data) || data.messageType in ['text', 'call', 'media', 'file', 'video', 'apk', 'document']) &&
              (!('callType' in data) || data.callType in ['', 'voice', 'video']) &&
              (!('callStatus' in data) || data.callStatus in ['', 'missed', 'declined', 'ended', 'failed']) &&
              (!('callId' in data) || (data.callId is string && data.callId.size() <= 128)) &&
@@ -201,7 +216,14 @@ service cloud.firestore {
              data.authorId is string && data.authorId.size() >= 1 && data.authorId.size() <= 128 &&
              data.authorName is string && data.authorName.size() >= 1 && data.authorName.size() <= 80 &&
              data.authorHandle is string && data.authorHandle.size() >= 2 && data.authorHandle.size() <= 40 &&
+             (!('authorAvatarBase64' in data) || (data.authorAvatarBase64 is string && data.authorAvatarBase64.size() <= 300000)) &&
              data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
+             (!('replyToCommentId' in data) || (data.replyToCommentId is string && data.replyToCommentId.size() <= 128)) &&
+             (!('replyToAuthorName' in data) || (data.replyToAuthorName is string && data.replyToAuthorName.size() <= 80)) &&
+             (!('likesCount' in data) || (data.likesCount is int && data.likesCount >= 0)) &&
+             (!('dislikesCount' in data) || (data.dislikesCount is int && data.dislikesCount >= 0)) &&
+             (!('likedByUids' in data) || (data.likedByUids is list && data.likedByUids.size() <= 1000 && (data.likedByUids.size() == 0 || data.likedByUids[0] is string))) &&
+             (!('dislikedByUids' in data) || (data.dislikedByUids is list && data.dislikedByUids.size() <= 1000 && (data.dislikedByUids.size() == 0 || data.dislikedByUids[0] is string))) &&
              data.discoverable is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
@@ -281,6 +303,18 @@ service cloud.firestore {
                          isValidBlockedUser(incoming());
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(blockedId);
+      }
+
+      match /call_backups/{backupId} {
+        allow get: if isOwner(userId) && isValidId(backupId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(backupId) &&
+                         incoming().userId == request.auth.uid &&
+                         incoming().keys().hasAll(['userId', 'format', 'scope', 'fileName', 'recordCount', 'sizeBytes', 'payload', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'format', 'scope', 'fileName', 'recordCount', 'sizeBytes', 'payload', 'createdAt']) &&
+                         isValidCallBackup(incoming());
+        allow update: if false;
+        allow delete: if isOwner(userId) && isValidId(backupId);
       }
     }
 
@@ -510,6 +544,19 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['reporterId', 'targetType', 'targetId', 'reason', 'createdAt']) &&
                        isValidUserReport(incoming());
       allow update, delete: if false;
+    }
+
+    // 9. Minimal Push Delivery Tokens (get by exact UID for signed-in senders; no list/enumeration, no PII/presence)
+    match /push_tokens/{userId} {
+      allow get: if isSignedIn() && isValidId(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) && isValidId(userId) &&
+                               incoming().userId == request.auth.uid &&
+                               incoming().keys().hasAll(['userId', 'fcmToken', 'updatedAt']) &&
+                               incoming().keys().hasOnly(['userId', 'fcmToken', 'updatedAt']) &&
+                               incoming().fcmToken is string && incoming().fcmToken.size() <= 512 &&
+                               incoming().updatedAt is timestamp && incoming().updatedAt <= request.time;
+      allow delete: if isOwner(userId) && isValidId(userId);
     }
   }
 }

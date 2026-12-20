@@ -32,17 +32,23 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChatBubbleOutline
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.ThumbDown
+import androidx.compose.material.icons.filled.ThumbUp
+import androidx.compose.material.icons.outlined.ThumbDown
+import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -110,7 +116,8 @@ fun FeedTabScreen(
     onDeletePost: (String) -> Unit,
     onOpenComments: (FeedPost) -> Unit,
     onCloseComments: () -> Unit,
-    onSubmitComment: (FeedPost, String, () -> Unit) -> Unit,
+    onSubmitComment: (post: FeedPost, text: String, replyToCommentId: String, replyToAuthorName: String, onDone: () -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onVoteComment: (post: FeedPost, comment: PostComment, isLike: Boolean) -> Unit = { _, _, _ -> },
     onCreatePost: (caption: String, location: String, imageBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit,
@@ -347,6 +354,8 @@ fun FeedTabScreen(
             containerColor = MaterialTheme.colorScheme.surface
         ) {
             var commentInput by remember { mutableStateOf("") }
+            var replyingToComment by remember { mutableStateOf<PostComment?>(null) }
+
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -363,9 +372,9 @@ fun FeedTabScreen(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(280.dp),
+                        .height(300.dp),
                     contentPadding = PaddingValues(vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                    verticalArrangement = Arrangement.spacedBy(14.dp)
                 ) {
                     if (activeComments.isEmpty()) {
                         item(key = "no_comments") {
@@ -377,36 +386,234 @@ fun FeedTabScreen(
                             )
                         }
                     } else {
-                        items(activeComments, key = { it.id }) { c ->
-                            Row(verticalAlignment = Alignment.Top) {
+                        val orderedComments = buildList {
+                            val childrenByParent = activeComments
+                                .filter { it.replyToCommentId.isNotBlank() }
+                                .groupBy { it.replyToCommentId }
+                            val topLevelIds = activeComments
+                                .filter { it.replyToCommentId.isBlank() }
+                                .map { it.id }
+                                .toSet()
+                            val emitted = mutableSetOf<String>()
+                            fun appendWithReplies(comment: PostComment, depth: Int) {
+                                if (!emitted.add(comment.id)) return
+                                add(comment to depth)
+                                childrenByParent[comment.id].orEmpty().forEach { child ->
+                                    appendWithReplies(child, (depth + 1).coerceAtMost(2))
+                                }
+                            }
+                            activeComments.filter { it.replyToCommentId.isBlank() || it.replyToCommentId !in topLevelIds && it.replyToCommentId !in emitted }
+                                .forEach { root ->
+                                    if (root.replyToCommentId.isBlank()) {
+                                        appendWithReplies(root, 0)
+                                    }
+                                }
+                            activeComments.forEach { orphan ->
+                                appendWithReplies(orphan, if (orphan.replyToCommentId.isNotBlank()) 1 else 0)
+                            }
+                        }
+
+                        items(orderedComments, key = { it.first.id }) { (c, depth) ->
+                            val isLiked = currentUserId in c.likedByUids
+                            val isDisliked = currentUserId in c.dislikedByUids
+                            val commenterProfile = directoryById[c.authorId] ?: PublicProfile(
+                                userId = c.authorId,
+                                displayName = c.authorName,
+                                username = c.authorHandle,
+                                avatarBase64 = c.authorAvatarBase64
+                            )
+                            val indentStart = (depth * 28).dp
+
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = indentStart),
+                                verticalAlignment = Alignment.Top
+                            ) {
+                                if (depth > 0) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(end = 8.dp, top = 4.dp)
+                                            .width(2.dp)
+                                            .height(44.dp)
+                                            .clip(RoundedCornerShape(1.dp))
+                                            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
+                                    )
+                                }
                                 PulseAvatar(
                                     name = c.authorName,
                                     colorSeed = c.authorId,
-                                    avatarBase64 = directoryById[c.authorId]?.avatarBase64 ?: "",
-                                    size = 34.dp
+                                    avatarBase64 = directoryById[c.authorId]?.avatarBase64 ?: c.authorAvatarBase64,
+                                    size = if (depth > 0) 30.dp else 36.dp,
+                                    modifier = Modifier.clickable {
+                                        activeCommentPost = null
+                                        onCloseComments()
+                                        onOpenUserProfile(commenterProfile)
+                                    }
                                 )
                                 Spacer(modifier = Modifier.width(10.dp))
                                 Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = buildAnnotatedString {
-                                            withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                                                append("@${c.authorHandle} ")
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            text = "@${c.authorHandle}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                            modifier = Modifier.clickable {
+                                                activeCommentPost = null
+                                                onCloseComments()
+                                                onOpenUserProfile(commenterProfile)
                                             }
-                                            append(c.text)
-                                        },
+                                        )
+                                        Text(
+                                            text = formatRelativeTimestamp(c.createdAt),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                                        )
+                                    }
+
+                                    if (c.replyToAuthorName.isNotBlank()) {
+                                        Text(
+                                            text = "Replying to @${c.replyToAuthorName}",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(vertical = 1.dp)
+                                        )
+                                    }
+
+                                    Spacer(modifier = Modifier.height(2.dp))
+                                    Text(
+                                        text = c.text,
                                         style = MaterialTheme.typography.bodyMedium,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )
-                                    Text(
-                                        text = formatRelativeTimestamp(c.createdAt),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
+
+                                    // Comment Actions: Like, Dislike, Reply
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .padding(top = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                    ) {
+                                        // Like
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onVoteComment(post, c, true) }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                                .testTag("comment_like_${c.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isLiked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
+                                                contentDescription = "Like comment",
+                                                tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            if (c.likesCount > 0) {
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = "${c.likesCount}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+
+                                        // Dislike
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { onVoteComment(post, c, false) }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                                .testTag("comment_dislike_${c.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = if (isDisliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
+                                                contentDescription = "Dislike comment",
+                                                tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            if (c.dislikesCount > 0) {
+                                                Spacer(modifier = Modifier.width(4.dp))
+                                                Text(
+                                                    text = "${c.dislikesCount}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+
+                                        // Reply
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            modifier = Modifier
+                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
+                                                .clip(RoundedCornerShape(8.dp))
+                                                .clickable { replyingToComment = c }
+                                                .padding(horizontal = 4.dp, vertical = 6.dp)
+                                                .testTag("comment_reply_${c.id}")
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Reply,
+                                                contentDescription = "Reply",
+                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text(
+                                                text = "Reply",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                                            )
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
+
+                // Reply preview banner
+                replyingToComment?.let { replyTarget ->
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(bottom = 6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Replying to @${replyTarget.authorHandle}",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                            IconButton(
+                                onClick = { replyingToComment = null },
+                                modifier = Modifier.size(24.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Cancel reply",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -416,7 +623,12 @@ fun FeedTabScreen(
                     OutlinedTextField(
                         value = commentInput,
                         onValueChange = { commentInput = it },
-                        placeholder = { Text("Add a comment...") },
+                        placeholder = {
+                            Text(
+                                if (replyingToComment != null) "Reply to @${replyingToComment?.authorHandle}..."
+                                else "Add a comment..."
+                            )
+                        },
                         singleLine = true,
                         shape = RoundedCornerShape(22.dp),
                         modifier = Modifier
@@ -427,8 +639,14 @@ fun FeedTabScreen(
                     IconButton(
                         onClick = {
                             if (commentInput.isNotBlank()) {
-                                onSubmitComment(post, commentInput) {
+                                onSubmitComment(
+                                    post,
+                                    commentInput,
+                                    replyingToComment?.id.orEmpty(),
+                                    replyingToComment?.authorHandle.orEmpty()
+                                ) {
                                     commentInput = ""
+                                    replyingToComment = null
                                 }
                             }
                         },

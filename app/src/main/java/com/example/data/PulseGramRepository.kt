@@ -608,12 +608,75 @@ class PulseGramRepository(
         }
     }
 
+    private val fcmTokenCache = java.util.concurrent.ConcurrentHashMap<String, Pair<String, Long>>()
+    private val fcmCacheTtlMs = 30_000L
+
+    fun invalidateRecipientFcmToken(userId: String) {
+        val cleanId = userId.trim()
+        if (cleanId.isNotEmpty()) {
+            fcmTokenCache.remove(cleanId)
+        }
+    }
+
+    suspend fun getRecipientFcmToken(userId: String): String? {
+        val cleanId = userId.trim()
+        if (cleanId.isEmpty()) return null
+        val now = System.currentTimeMillis()
+        fcmTokenCache[cleanId]?.let { (cachedToken, cachedAt) ->
+            if (now - cachedAt < fcmCacheTtlMs && cachedToken.isNotBlank()) {
+                return cachedToken
+            }
+        }
+        // 1. Primary cross-user lookup: /push_tokens/{uid} (signed-in get allowed, non-listable, zero PII)
+        val tokenFromPushTokens = try {
+            val doc = db.collection("push_tokens").document(cleanId).get().await()
+            doc.getString("fcmToken")?.trim()?.takeIf { it.isNotEmpty() }
+        } catch (_: Exception) {
+            null
+        }
+        if (tokenFromPushTokens != null) {
+            fcmTokenCache[cleanId] = tokenFromPushTokens to now
+            return tokenFromPushTokens
+        }
+        // 2. Fallback: owner-only /users/{uid} (succeeds if testing across devices on same account)
+        return try {
+            val doc = db.collection("users").document(cleanId).get().await()
+            val token = doc.getString("fcmToken")?.trim()?.takeIf { it.isNotEmpty() }
+            if (token != null) {
+                fcmTokenCache[cleanId] = token to now
+            }
+            token
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun saveFcmToken(token: String): Result<Unit> {
         var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
         return try {
             val uid = auth.currentUser?.uid ?: return Result.success(Unit)
             val cleanToken = token.trim().take(512)
             if (cleanToken.isEmpty()) return Result.success(Unit)
+            fcmTokenCache[uid] = cleanToken to System.currentTimeMillis()
+
+            // 1. Always publish to /push_tokens/{uid} so senders can resolve this device's token securely
+            try {
+                val pushRef = db.collection("push_tokens").document(uid)
+                pushRef.set(
+                    mapOf(
+                        "userId" to uid,
+                        "fcmToken" to cleanToken,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    ),
+                    com.google.firebase.firestore.SetOptions.merge()
+                ).await()
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                handleFirestoreError(e, OperationType.UPDATE, "push_tokens/$uid")
+            }
+
+            // 2. Also keep /users/{uid}.fcmToken in sync for owner profile display and legacy relays
             val ref = db.collection("users").document(uid)
             docPath = ref.path
             if (ref.get().await().exists()) {
@@ -631,6 +694,69 @@ class PulseGramRepository(
             handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
+    }
+
+    data class PushTokenSyncReport(
+        val userId: String = "",
+        val localToken: String = "",
+        val usersDocToken: String = "",
+        val usersDocSynced: Boolean = false,
+        val usersDocError: String = "",
+        val pushTokensDocToken: String = "",
+        val pushTokensDocSynced: Boolean = false,
+        val pushTokensDocError: String = "",
+        val checkedAtMillis: Long = System.currentTimeMillis()
+    ) {
+        val isFullySynced: Boolean
+            get() = localToken.isNotBlank() && usersDocSynced && pushTokensDocSynced
+        val hasPermissionIssue: Boolean
+            get() = pushTokensDocError.contains("PERMISSION_DENIED", ignoreCase = true) ||
+                usersDocError.contains("PERMISSION_DENIED", ignoreCase = true)
+    }
+
+    suspend fun verifyPushTokenSync(localToken: String): PushTokenSyncReport {
+        val uid = auth.currentUser?.uid.orEmpty()
+        val cleanLocal = localToken.trim()
+        if (uid.isEmpty()) {
+            return PushTokenSyncReport(
+                localToken = cleanLocal,
+                usersDocError = "Not signed in",
+                pushTokensDocError = "Not signed in"
+            )
+        }
+
+        var usersToken = ""
+        var usersErr = ""
+        try {
+            val doc = db.collection("users").document(uid).get().await()
+            usersToken = doc.getString("fcmToken")?.trim().orEmpty()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            usersErr = e.localizedMessage ?: e.javaClass.simpleName
+        }
+
+        var pushDocToken = ""
+        var pushDocErr = ""
+        try {
+            val doc = db.collection("push_tokens").document(uid).get().await()
+            pushDocToken = doc.getString("fcmToken")?.trim().orEmpty()
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            pushDocErr = e.localizedMessage ?: e.javaClass.simpleName
+        }
+
+        return PushTokenSyncReport(
+            userId = uid,
+            localToken = cleanLocal,
+            usersDocToken = usersToken,
+            usersDocSynced = cleanLocal.isNotBlank() && usersToken == cleanLocal,
+            usersDocError = usersErr,
+            pushTokensDocToken = pushDocToken,
+            pushTokensDocSynced = cleanLocal.isNotBlank() && pushDocToken == cleanLocal,
+            pushTokensDocError = pushDocErr
+        )
     }
 
     suspend fun updatePinnedChats(pinnedChatIds: List<String>): Result<Unit> {
@@ -1398,6 +1524,11 @@ class PulseGramRepository(
         audioBase64: String? = null,
         audioUrl: String? = null,
         audioDurationSec: Long? = null,
+        fileBase64: String? = null,
+        fileName: String? = null,
+        fileMimeType: String? = null,
+        fileSize: Long? = null,
+        messageType: String = "text",
         replyToId: String? = null,
         replyPreview: String? = null,
         statusReplyRef: String? = null,
@@ -1408,13 +1539,14 @@ class PulseGramRepository(
             val uid = requireUserId()
             val trimmed = text.trim().take(2000)
             val hasAudio = !audioBase64.isNullOrBlank() || !audioUrl.isNullOrBlank()
-            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio) {
+            val hasFile = !fileBase64.isNullOrBlank()
+            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio || hasFile) {
                 "Cannot send empty message"
             }
             MediaBudget.assertWithinDocumentSafetyLimit(
                 label = "Message attachment",
-                mediaFields = listOf(imageBase64, audioBase64),
-                textFields = listOf(trimmed, replyPreview, statusReplyRef, audioUrl)
+                mediaFields = listOf(imageBase64, audioBase64, fileBase64),
+                textFields = listOf(trimmed, replyPreview, statusReplyRef, audioUrl, fileName, fileMimeType)
             )
 
             val chatRef = db.collection("chats").document(chat.id)
@@ -1470,6 +1602,11 @@ class PulseGramRepository(
                 "audioBase64" to audioBase64?.takeIf { it.isNotBlank() },
                 "audioUrl" to audioUrl?.takeIf { it.isNotBlank() }?.take(500),
                 "audioDurationSec" to if (hasAudio) (audioDurationSec ?: 1L).coerceIn(0L, 180L) else null,
+                "fileBase64" to fileBase64?.takeIf { it.isNotBlank() },
+                "fileName" to fileName?.takeIf { it.isNotBlank() }?.take(160),
+                "fileMimeType" to fileMimeType?.takeIf { it.isNotBlank() }?.take(100),
+                "fileSize" to if (hasFile) fileSize else null,
+                "messageType" to if (messageType != "text") messageType else null,
                 "replyToId" to replyToId?.takeIf { it.isNotBlank() }?.take(128),
                 "replyPreview" to replyPreview?.takeIf { it.isNotBlank() }?.take(240),
                 "statusReplyRef" to statusReplyRef?.takeIf { it.isNotBlank() }?.take(140),
@@ -1485,7 +1622,13 @@ class PulseGramRepository(
             val preview = when {
                 trimmed.isNotEmpty() -> trimmed.take(500)
                 hasAudio -> "Voice note (${(audioDurationSec ?: 1L)}s)"
-                else -> "Photo"
+                !imageBase64.isNullOrBlank() -> "Photo"
+                hasFile -> when (messageType) {
+                    "video" -> "Video: ${fileName ?: "video"}"
+                    "apk" -> "APK: ${fileName ?: "app.apk"}"
+                    else -> "File: ${fileName ?: "attachment"}"
+                }
+                else -> "Message"
             }
 
             val updatedUnread = safeParticipants.associateWith { participantId ->
@@ -1693,7 +1836,82 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun addComment(post: FeedPost, profile: PublicProfile, text: String): Result<Unit> {
+    suspend fun getPostById(postId: String): Result<FeedPost?> {
+        val cleanId = postId.trim()
+        if (cleanId.isEmpty()) return Result.success(null)
+        var docPath = "posts/$cleanId"
+        return try {
+            val ref = db.collection("posts").document(cleanId)
+            docPath = ref.path
+            val snap = ref.get().await()
+            if (!snap.exists()) return Result.success(null)
+            val post = snap.toObject(FeedPost::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+            Result.success(post)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.GET, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun voteComment(postId: String, commentId: String, isLike: Boolean): Result<Unit> {
+        var docPath = "posts/$postId/comments/$commentId"
+        return try {
+            val uid = requireUserId()
+            val commentRef = db.collection("posts").document(postId).collection("comments").document(commentId)
+            docPath = commentRef.path
+            val snap = commentRef.get().await()
+            if (!snap.exists()) return Result.success(Unit)
+
+            val currentLiked = (snap.get("likedByUids") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+            val currentDisliked = (snap.get("dislikedByUids") as? List<*>)?.mapNotNull { it as? String } ?: emptyList()
+
+            val newLiked: List<String>
+            val newDisliked: List<String>
+
+            if (isLike) {
+                if (uid in currentLiked) {
+                    newLiked = currentLiked.filterNot { it == uid }
+                    newDisliked = currentDisliked
+                } else {
+                    newLiked = (currentLiked + uid).distinct()
+                    newDisliked = currentDisliked.filterNot { it == uid }
+                }
+            } else {
+                if (uid in currentDisliked) {
+                    newDisliked = currentDisliked.filterNot { it == uid }
+                    newLiked = currentLiked
+                } else {
+                    newDisliked = (currentDisliked + uid).distinct()
+                    newLiked = currentLiked.filterNot { it == uid }
+                }
+            }
+
+            commentRef.update(
+                mapOf(
+                    "likesCount" to newLiked.size.toLong(),
+                    "dislikesCount" to newDisliked.size.toLong(),
+                    "likedByUids" to newLiked,
+                    "dislikedByUids" to newDisliked
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun addComment(
+        post: FeedPost,
+        profile: PublicProfile,
+        text: String,
+        replyToCommentId: String = "",
+        replyToAuthorName: String = ""
+    ): Result<Unit> {
         var docPath = "posts/${post.id}/comments"
         return try {
             val uid = requireUserId()
@@ -1705,19 +1923,32 @@ class PulseGramRepository(
             val commentRef = postRef.collection("comments").document(commentId)
             docPath = commentRef.path
 
-            val batch = db.batch()
-            batch.set(
-                commentRef,
-                mapOf(
-                    "postId" to post.id,
-                    "authorId" to uid,
-                    "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
-                    "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
-                    "text" to clean,
-                    "discoverable" to true,
-                    "createdAt" to FieldValue.serverTimestamp()
-                )
+            val payload = mutableMapOf<String, Any>(
+                "postId" to post.id,
+                "authorId" to uid,
+                "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
+                "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
+                "text" to clean,
+                "likesCount" to 0L,
+                "dislikesCount" to 0L,
+                "likedByUids" to emptyList<String>(),
+                "dislikedByUids" to emptyList<String>(),
+                "discoverable" to true,
+                "createdAt" to FieldValue.serverTimestamp()
             )
+
+            if (profile.avatarBase64.isNotBlank()) {
+                payload["authorAvatarBase64"] = profile.avatarBase64.take(300000)
+            }
+            if (replyToCommentId.isNotBlank()) {
+                payload["replyToCommentId"] = replyToCommentId.take(128)
+            }
+            if (replyToAuthorName.isNotBlank()) {
+                payload["replyToAuthorName"] = replyToAuthorName.take(80)
+            }
+
+            val batch = db.batch()
+            batch.set(commentRef, payload)
             batch.update(
                 postRef,
                 mapOf(
@@ -1954,7 +2185,7 @@ class PulseGramRepository(
         emitAll(
             db.collection("calls")
                 .whereArrayContains("participantIds", uid)
-                .limit(20)
+                .limit(60)
                 .snapshots()
                 .map { snap ->
                     snap.toObjects(CallSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
@@ -2056,6 +2287,106 @@ class PulseGramRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCallRecord(callId: String): Result<Unit> {
+        var docPath = "calls/$callId"
+        return try {
+            requireUserId()
+            val ref = db.collection("calls").document(callId)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    fun observeCallBackups(userId: String): Flow<List<CallHistoryBackup>> = flow {
+        if (userId.isBlank()) {
+            emit(emptyList())
+            return@flow
+        }
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/call_backups"
+        emitAll(
+            db.collection("users").document(uid)
+                .collection("call_backups")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(20)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(CallHistoryBackup::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    suspend fun uploadCallBackup(
+        format: String,
+        scope: String,
+        fileName: String,
+        recordCount: Int,
+        payload: String
+    ): Result<String> {
+        val maxInlineBytes = 340_000
+        val payloadBytes = payload.toByteArray(Charsets.UTF_8).size
+        if (payloadBytes > maxInlineBytes || payload.length > maxInlineBytes) {
+            return Result.failure(
+                IllegalArgumentException(
+                    "Backup exceeds the 340 KB secure cloud snapshot limit (${payloadBytes / 1024} KB). Filter records or save locally instead."
+                )
+            )
+        }
+        var docPath = "users/call_backups"
+        return try {
+            val uid = requireUserId()
+            val backupId = newDocId("cback")
+            val ref = db.collection("users").document(uid)
+                .collection("call_backups").document(backupId)
+            docPath = ref.path
+            val safeFormat = if (format.equals("json", ignoreCase = true)) "json" else "csv"
+            val safeScope = if (scope.equals("filtered", ignoreCase = true)) "filtered" else "all"
+            ref.set(
+                mapOf(
+                    "userId" to uid,
+                    "format" to safeFormat,
+                    "scope" to safeScope,
+                    "fileName" to fileName.take(120).ifBlank { "pulsegram_calls.$safeFormat" },
+                    "recordCount" to recordCount.coerceIn(0, 500),
+                    "sizeBytes" to payloadBytes,
+                    "payload" to payload,
+                    "createdAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(backupId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteCallBackup(backupId: String): Result<Unit> {
+        var docPath = "users/call_backups/$backupId"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("users").document(uid)
+                .collection("call_backups").document(backupId)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }
