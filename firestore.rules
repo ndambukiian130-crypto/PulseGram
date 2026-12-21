@@ -82,6 +82,7 @@ service cloud.firestore {
     function isValidSavedPostRef(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.postId is string && isValidId(data.postId) &&
+             (!('tags' in data) || (data.tags is list && data.tags.size() <= 10 && (data.tags.size() == 0 || data.tags[0] is string))) &&
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
@@ -140,10 +141,17 @@ service cloud.firestore {
              (!('seenBy' in data) || data.seenBy is map) &&
              (!('starredBy' in data) || (data.starredBy is map && data.starredBy.size() <= 100)) &&
              (!('forwarded' in data) || data.forwarded is bool) &&
-             (!('messageType' in data) || data.messageType in ['text', 'call', 'media', 'file', 'video', 'apk', 'document']) &&
+             (!('messageType' in data) || data.messageType in ['text', 'call', 'media', 'file', 'video', 'apk', 'document', 'location']) &&
              (!('callType' in data) || data.callType in ['', 'voice', 'video']) &&
              (!('callStatus' in data) || data.callStatus in ['', 'missed', 'declined', 'ended', 'failed']) &&
              (!('callId' in data) || (data.callId is string && data.callId.size() <= 128)) &&
+             (!('locationLat' in data) || (data.locationLat is number && data.locationLat >= -90 && data.locationLat <= 90)) &&
+             (!('locationLng' in data) || (data.locationLng is number && data.locationLng >= -180 && data.locationLng <= 180)) &&
+             (!('locationAccuracyM' in data) || (data.locationAccuracyM is number && data.locationAccuracyM >= 0 && data.locationAccuracyM <= 50000)) &&
+             (!('locationLabel' in data) || (data.locationLabel is string && data.locationLabel.size() <= 120)) &&
+             (!('locationLiveUntilMs' in data) || (data.locationLiveUntilMs is int && data.locationLiveUntilMs >= 0)) &&
+             (!('locationUpdatedAtMs' in data) || (data.locationUpdatedAtMs is int && data.locationUpdatedAtMs >= 0)) &&
+             (!('locationActive' in data) || data.locationActive is bool) &&
              (!('disappearAfterSec' in data) || (data.disappearAfterSec is int && data.disappearAfterSec >= 0 && data.disappearAfterSec <= 2592000)) &&
              (!('expiresAtMs' in data) || (data.expiresAtMs is int && data.expiresAtMs >= 0)) &&
              data.deleted is bool &&
@@ -224,6 +232,7 @@ service cloud.firestore {
              data.text is string && data.text.size() >= 1 && data.text.size() <= 500 &&
              (!('replyToCommentId' in data) || (data.replyToCommentId is string && data.replyToCommentId.size() <= 128)) &&
              (!('replyToAuthorName' in data) || (data.replyToAuthorName is string && data.replyToAuthorName.size() <= 80)) &&
+             (!('rootCommentId' in data) || (data.rootCommentId is string && data.rootCommentId.size() <= 128)) &&
              (!('likesCount' in data) || (data.likesCount is int && data.likesCount >= 0)) &&
              (!('dislikesCount' in data) || (data.dislikesCount is int && data.dislikesCount >= 0)) &&
              (!('likedByUids' in data) || (data.likedByUids is list && data.likedByUids.size() <= 1000 && (data.likedByUids.size() == 0 || data.likedByUids[0] is string))) &&
@@ -247,6 +256,9 @@ service cloud.firestore {
              data.viewerNames is list && data.viewerNames.size() <= 200 && (data.viewerNames.size() == 0 || data.viewerNames[0] is string) &&
              (!('viewerTimestamps' in data) || (data.viewerTimestamps is map && data.viewerTimestamps.size() <= 200)) &&
              (!('reactions' in data) || (data.reactions is map && data.reactions.size() <= 200)) &&
+             (!('pollQuestion' in data) || (data.pollQuestion is string && data.pollQuestion.size() <= 140)) &&
+             (!('pollOptions' in data) || (data.pollOptions is list && data.pollOptions.size() <= 4 && (data.pollOptions.size() == 0 || data.pollOptions[0] is string))) &&
+             (!('pollVotes' in data) || (data.pollVotes is map && data.pollVotes.size() <= 200)) &&
              data.discoverable is bool &&
              data.expiresAtMs is int && data.expiresAtMs > 0 &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
@@ -289,9 +301,14 @@ service cloud.firestore {
                          incoming().userId == request.auth.uid &&
                          incoming().postId == postId &&
                          incoming().keys().hasAll(['userId', 'postId', 'createdAt']) &&
-                         incoming().keys().hasOnly(['userId', 'postId', 'createdAt']) &&
+                         incoming().keys().hasOnly(['userId', 'postId', 'tags', 'createdAt']) &&
                          isValidSavedPostRef(incoming());
-        allow update: if false;
+        allow update: if isOwner(userId) && isValidId(postId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().postId == existing().postId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['tags']) &&
+                         isValidSavedPostRef(incoming());
         allow delete: if isOwner(userId) && isValidId(postId);
       }
 
@@ -414,7 +431,7 @@ service cloud.firestore {
                          isChatParticipant(chatId) &&
                          incoming().chatId == chatId &&
                          incoming().keys().hasAll(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'status', 'deleted', 'createdAt', 'updatedAt']) &&
-                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'fileBase64', 'fileName', 'fileMimeType', 'fileSize', 'replyToId', 'replyPreview', 'statusReplyRef', 'status', 'reactions', 'seenBy', 'starredBy', 'forwarded', 'messageType', 'callType', 'callStatus', 'callId', 'disappearAfterSec', 'expiresAtMs', 'deleted', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['chatId', 'senderId', 'senderName', 'participantIds', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'fileBase64', 'fileName', 'fileMimeType', 'fileSize', 'replyToId', 'replyPreview', 'statusReplyRef', 'status', 'reactions', 'seenBy', 'starredBy', 'forwarded', 'messageType', 'callType', 'callStatus', 'callId', 'locationLat', 'locationLng', 'locationAccuracyM', 'locationLabel', 'locationLiveUntilMs', 'locationUpdatedAtMs', 'locationActive', 'disappearAfterSec', 'expiresAtMs', 'deleted', 'createdAt', 'updatedAt']) &&
                          isValidChatMessage(incoming());
         allow update: if isSignedIn() && isValidId(messageId) &&
                          (isChatParticipant(chatId) || request.auth.uid in existing().participantIds) &&
@@ -425,6 +442,10 @@ service cloud.firestore {
                            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'seenBy', 'updatedAt']) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt']) ||
                            incoming().diff(existing()).affectedKeys().hasOnly(['starredBy', 'updatedAt']) ||
+                           (
+                             existing().senderId == request.auth.uid &&
+                             incoming().diff(existing()).affectedKeys().hasOnly(['locationLat', 'locationLng', 'locationAccuracyM', 'locationLabel', 'locationLiveUntilMs', 'locationUpdatedAtMs', 'locationActive', 'updatedAt'])
+                           ) ||
                            (
                              existing().senderId == request.auth.uid &&
                              incoming().diff(existing()).affectedKeys().hasOnly(['deleted', 'text', 'imageBase64', 'audioBase64', 'audioUrl', 'audioDurationSec', 'fileBase64', 'fileName', 'fileMimeType', 'fileSize', 'updatedAt'])
@@ -497,9 +518,16 @@ service cloud.firestore {
                          incoming().authorId == request.auth.uid &&
                          incoming().postId == postId &&
                          incoming().keys().hasAll(['postId', 'authorId', 'authorName', 'authorHandle', 'text', 'discoverable', 'createdAt']) &&
-                         incoming().keys().hasOnly(['postId', 'authorId', 'authorName', 'authorHandle', 'text', 'discoverable', 'createdAt']) &&
+                         incoming().keys().hasOnly(['postId', 'authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'text', 'replyToCommentId', 'replyToAuthorName', 'rootCommentId', 'likesCount', 'dislikesCount', 'likedByUids', 'dislikedByUids', 'discoverable', 'createdAt']) &&
                          isValidPostComment(incoming());
-        allow update: if false;
+        allow update: if isSignedIn() && isValidId(commentId) &&
+                         incoming().authorId == existing().authorId &&
+                         incoming().postId == existing().postId &&
+                         incoming().createdAt == existing().createdAt &&
+                         isValidPostComment(incoming()) &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['likesCount', 'dislikesCount', 'likedByUids', 'dislikedByUids']) &&
+                         incoming().likesCount == incoming().likedByUids.size() &&
+                         incoming().dislikesCount == incoming().dislikedByUids.size();
         allow delete: if isSignedIn() && isValidId(commentId) && existing().authorId == request.auth.uid;
       }
     }
@@ -511,7 +539,7 @@ service cloud.firestore {
       allow create: if isSignedIn() && isValidId(statusId) &&
                        incoming().authorId == request.auth.uid &&
                        incoming().keys().hasAll(['authorId', 'authorName', 'authorHandle', 'textStatus', 'gradientIndex', 'fontStyleIndex', 'viewerIds', 'viewerNames', 'discoverable', 'expiresAtMs', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'textStatus', 'textContent', 'gradientIndex', 'fontStyleIndex', 'imageBase64', 'caption', 'viewerIds', 'viewerNames', 'viewerTimestamps', 'reactions', 'discoverable', 'expiresAtMs', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'textStatus', 'textContent', 'gradientIndex', 'fontStyleIndex', 'imageBase64', 'caption', 'viewerIds', 'viewerNames', 'viewerTimestamps', 'reactions', 'pollQuestion', 'pollOptions', 'pollVotes', 'discoverable', 'expiresAtMs', 'createdAt', 'updatedAt']) &&
                        isValidStatusStory(incoming());
       allow update: if isSignedIn() && isValidId(statusId) &&
                        incoming().authorId == existing().authorId &&
@@ -519,7 +547,20 @@ service cloud.firestore {
                        isValidStatusStory(incoming()) && (
                          incoming().diff(existing()).affectedKeys().hasOnly(['viewerIds', 'viewerNames', 'viewerTimestamps', 'updatedAt']) ||
                          incoming().diff(existing()).affectedKeys().hasOnly(['viewerIds', 'viewerNames', 'updatedAt']) ||
-                         incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt'])
+                         incoming().diff(existing()).affectedKeys().hasOnly(['reactions', 'updatedAt']) ||
+                         (
+                           incoming().diff(existing()).affectedKeys().hasOnly(['pollVotes', 'updatedAt']) &&
+                           existing().get('pollOptions', []).size() >= 2 &&
+                           incoming().get('pollVotes', {}).diff(existing().get('pollVotes', {})).affectedKeys().hasOnly([request.auth.uid]) &&
+                           (
+                             !(request.auth.uid in incoming().get('pollVotes', {})) ||
+                             (
+                               incoming().pollVotes[request.auth.uid] is int &&
+                               incoming().pollVotes[request.auth.uid] >= 0 &&
+                               incoming().pollVotes[request.auth.uid] < existing().pollOptions.size()
+                             )
+                           )
+                         )
                        );
       allow delete: if isSignedIn() && isValidId(statusId) && existing().authorId == request.auth.uid;
     }

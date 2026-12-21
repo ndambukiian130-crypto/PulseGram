@@ -55,6 +55,7 @@ import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PhotoLibrary
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -138,6 +139,8 @@ fun ProfileTabScreen(
     isDarkTheme: Boolean,
     ghostModeEnabled: Boolean,
     biometricLockEnabled: Boolean,
+    interactionSoundsEnabled: Boolean = true,
+    hapticFeedbackEnabled: Boolean = true,
     lastPushRelayStatus: String = "",
     onRefreshAndVerifyFcmToken: suspend (String) -> PushTokenSyncReport = {
         PushTokenSyncReport(localToken = it)
@@ -148,6 +151,8 @@ fun ProfileTabScreen(
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleGhostMode: (Boolean) -> Unit,
     onToggleBiometricLock: (Boolean) -> Unit,
+    onToggleInteractionSounds: (Boolean) -> Unit = {},
+    onToggleHapticFeedback: (Boolean) -> Unit = {},
     onRequestNotificationPermission: () -> Unit,
     onSaveCallRelayConfig: (CallRelayConfig) -> Unit = {},
     onUnblockUser: (String) -> Unit = {},
@@ -228,6 +233,8 @@ fun ProfileTabScreen(
             isDarkTheme = isDarkTheme,
             ghostModeEnabled = ghostModeEnabled,
             biometricLockEnabled = biometricLockEnabled,
+            interactionSoundsEnabled = interactionSoundsEnabled,
+            hapticFeedbackEnabled = hapticFeedbackEnabled,
             fcmToken = privateUser?.fcmToken ?: "",
             lastPushRelayStatus = lastPushRelayStatus,
             onRefreshAndVerifyFcmToken = onRefreshAndVerifyFcmToken,
@@ -238,6 +245,8 @@ fun ProfileTabScreen(
             onToggleDarkTheme = onToggleDarkTheme,
             onToggleGhostMode = onToggleGhostMode,
             onToggleBiometricLock = onToggleBiometricLock,
+            onToggleInteractionSounds = onToggleInteractionSounds,
+            onToggleHapticFeedback = onToggleHapticFeedback,
             onRequestNotificationPermission = onRequestNotificationPermission,
             onSaveCallRelayConfig = onSaveCallRelayConfig,
             onUnblockUser = onUnblockUser,
@@ -574,16 +583,36 @@ fun ProfileTabScreen(
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
                         rowItems.forEach { post ->
-                            PulseMediaImage(
-                                imageBase64 = post.imageBase64,
-                                contentDescription = post.caption.ifBlank { "Open post" },
-                                contentScale = ContentScale.Crop,
+                            Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .aspectRatio(1f)
                                     .clickable { onOpenPost(post) }
                                     .testTag("profile_post_${post.id}")
-                            )
+                            ) {
+                                PulseMediaImage(
+                                    imageBase64 = post.imageBase64,
+                                    contentDescription = post.caption.ifBlank { "Open post" },
+                                    contentScale = ContentScale.Crop,
+                                    modifier = Modifier.matchParentSize()
+                                )
+                                if (selectedGridTab == 1) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                            .padding(4.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Bookmark,
+                                            contentDescription = "Bookmarked",
+                                            tint = Color.White,
+                                            modifier = Modifier.size(13.dp)
+                                        )
+                                    }
+                                }
+                            }
                         }
                         repeat(3 - rowItems.size) {
                             Spacer(modifier = Modifier.weight(1f))
@@ -664,6 +693,8 @@ private fun ProfileSettingsScreen(
     isDarkTheme: Boolean,
     ghostModeEnabled: Boolean,
     biometricLockEnabled: Boolean,
+    interactionSoundsEnabled: Boolean,
+    hapticFeedbackEnabled: Boolean,
     fcmToken: String,
     lastPushRelayStatus: String,
     onRefreshAndVerifyFcmToken: suspend (String) -> PushTokenSyncReport,
@@ -674,6 +705,8 @@ private fun ProfileSettingsScreen(
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleGhostMode: (Boolean) -> Unit,
     onToggleBiometricLock: (Boolean) -> Unit,
+    onToggleInteractionSounds: (Boolean) -> Unit,
+    onToggleHapticFeedback: (Boolean) -> Unit,
     onRequestNotificationPermission: () -> Unit,
     onSaveCallRelayConfig: (CallRelayConfig) -> Unit,
     onUnblockUser: (String) -> Unit,
@@ -872,6 +905,78 @@ private fun ProfileSettingsScreen(
                             checked = isDarkTheme,
                             onCheckedChange = onToggleDarkTheme,
                             modifier = Modifier.testTag("theme_toggle_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.VolumeUp,
+                            contentDescription = "Interaction Sound Effects",
+                            tint = if (interactionSoundsEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Interaction Sound Effects",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Subtle audio cues for likes, sent messages & posted stories",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = interactionSoundsEnabled,
+                            onCheckedChange = onToggleInteractionSounds,
+                            modifier = Modifier.testTag("interaction_sounds_switch")
+                        )
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Vibration,
+                            contentDescription = "Haptic Feedback",
+                            tint = if (hapticFeedbackEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Haptic Feedback",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Gentle tactile pulses when liking, messaging & sharing",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = hapticFeedbackEnabled,
+                            onCheckedChange = onToggleHapticFeedback,
+                            modifier = Modifier.testTag("haptic_feedback_switch")
                         )
                     }
 

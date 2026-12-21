@@ -559,4 +559,319 @@ test("Disappearing ephemeral timers, disappearing voice/text messages, and starr
   );
 });
 
+test("Story poll stickers enforce valid options, per-user votes, and block vote spoofing", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("statuses").doc("st_poll_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorHandle: "alice",
+      textStatus: true,
+      textContent: "Weekend plan?",
+      gradientIndex: 1,
+      fontStyleIndex: 0,
+      imageBase64: "",
+      caption: "",
+      viewerIds: [],
+      viewerNames: [],
+      viewerTimestamps: {},
+      reactions: {},
+      pollQuestion: "Where should we go?",
+      pollOptions: ["Beach", "Mountains", "Coffee"],
+      pollVotes: {},
+      discoverable: true,
+      expiresAtMs: Date.now() + 86400000,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Bob casts a valid vote for option 0
+  await assertSucceeds(
+    bobDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [BOB_UID]: 0 },
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Bob switches his own vote to option 2
+  await assertSucceeds(
+    bobDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [BOB_UID]: 2 },
+      updatedAt: new Date(Date.now() - 900),
+    })
+  );
+
+  // Charlie adds his vote without altering Bob's vote
+  await assertSucceeds(
+    charlieDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [BOB_UID]: 2, [CHARLIE_UID]: 1 },
+      updatedAt: new Date(Date.now() - 800),
+    })
+  );
+
+  // Charlie cannot spoof or overwrite Bob's vote
+  await assertFails(
+    charlieDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [BOB_UID]: 1, [CHARLIE_UID]: 1 },
+      updatedAt: new Date(Date.now() - 700),
+    })
+  );
+
+  // Out-of-range option index fails
+  await assertFails(
+    bobDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [BOB_UID]: 9, [CHARLIE_UID]: 1 },
+      updatedAt: new Date(Date.now() - 600),
+    })
+  );
+
+  // Tampering with pollOptions on update fails
+  await assertFails(
+    bobDb.collection("statuses").doc("st_poll_1").update({
+      pollOptions: ["Hacked", "Option"],
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Bob retracts his own vote
+  await assertSucceeds(
+    bobDb.collection("statuses").doc("st_poll_1").update({
+      pollVotes: { [CHARLIE_UID]: 1 },
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+});
+
+test("Live location messages enforce coordinate bounds and sender-only live updates", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const dmId = `dm_${ALICE_UID}_${BOB_UID}_loc`;
+  const now = new Date(Date.now() - 5000);
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).set({
+      isGroup: false,
+      participantIds: [ALICE_UID, BOB_UID],
+      adminIds: [ALICE_UID, BOB_UID],
+      lastMessage: "Live location",
+      lastMessageStatus: "sent",
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("msg_loc_1").set({
+      chatId: dmId,
+      senderId: ALICE_UID,
+      senderName: "Alice",
+      participantIds: [ALICE_UID, BOB_UID],
+      text: "Live location",
+      messageType: "location",
+      locationLat: -1.2921,
+      locationLng: 36.8219,
+      locationAccuracyM: 12.5,
+      locationLabel: "Meeting point",
+      locationLiveUntilMs: Date.now() + 900000,
+      locationUpdatedAtMs: Date.now(),
+      locationActive: true,
+      status: "sent",
+      reactions: {},
+      seenBy: {},
+      starredBy: {},
+      deleted: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Sender Alice updates live coordinates
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("msg_loc_1").update({
+      locationLat: -1.2935,
+      locationLng: 36.8230,
+      locationAccuracyM: 8.0,
+      locationUpdatedAtMs: Date.now(),
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // Recipient Bob cannot spoof Alice's live coordinates
+  await assertFails(
+    bobDb.collection("chats").doc(dmId).collection("messages").doc("msg_loc_1").update({
+      locationLat: 0.0,
+      locationLng: 0.0,
+      updatedAt: new Date(Date.now() - 400),
+    })
+  );
+
+  // Invalid latitude out of range fails
+  await assertFails(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("msg_loc_1").update({
+      locationLat: 120.0,
+      updatedAt: new Date(Date.now() - 300),
+    })
+  );
+
+  // Sender Alice stops live sharing
+  await assertSucceeds(
+    aliceDb.collection("chats").doc(dmId).collection("messages").doc("msg_loc_1").update({
+      locationActive: false,
+      locationLiveUntilMs: 0,
+      locationUpdatedAtMs: Date.now(),
+      updatedAt: new Date(Date.now() - 200),
+    })
+  );
+});
+
+test("Nested comment replies, rootCommentId threads, and comment voting enforce rules", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_thread_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorHandle: "alice",
+      imageBase64: "img_data",
+      caption: "Sunset photo",
+      likedByUids: [],
+      likesCount: 0,
+      commentsCount: 0,
+      discoverable: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  // Alice creates a top-level comment
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_root").set({
+      postId: "post_thread_1",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorHandle: "alice",
+      text: "Great view!",
+      likesCount: 0,
+      dislikesCount: 0,
+      likedByUids: [],
+      dislikedByUids: [],
+      discoverable: true,
+      createdAt: now,
+    })
+  );
+
+  // Bob posts a nested reply referencing c_root
+  await assertSucceeds(
+    bobDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_reply_1").set({
+      postId: "post_thread_1",
+      authorId: BOB_UID,
+      authorName: "Bob",
+      authorHandle: "bob",
+      text: "Agreed, love the colors!",
+      replyToCommentId: "c_root",
+      replyToAuthorName: "alice",
+      rootCommentId: "c_root",
+      likesCount: 0,
+      dislikesCount: 0,
+      likedByUids: [],
+      dislikedByUids: [],
+      discoverable: true,
+      createdAt: new Date(Date.now() - 2000),
+    })
+  );
+
+  // Alice posts a reply-to-reply inside the same thread
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_reply_2").set({
+      postId: "post_thread_1",
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorHandle: "alice",
+      text: "Thanks Bob!",
+      replyToCommentId: "c_reply_1",
+      replyToAuthorName: "bob",
+      rootCommentId: "c_root",
+      likesCount: 0,
+      dislikesCount: 0,
+      likedByUids: [],
+      dislikedByUids: [],
+      discoverable: true,
+      createdAt: new Date(Date.now() - 1000),
+    })
+  );
+
+  // Bob can like Alice's reply with consistent counts
+  await assertSucceeds(
+    bobDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_reply_2").update({
+      likesCount: 1,
+      dislikesCount: 0,
+      likedByUids: [BOB_UID],
+      dislikedByUids: [],
+    })
+  );
+
+  // Bob cannot edit Alice's comment text
+  await assertFails(
+    bobDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_reply_2").update({
+      text: "Tampered text",
+    })
+  );
+
+  // Bob cannot spoof mismatched likesCount
+  await assertFails(
+    bobDb.collection("posts").doc("post_thread_1").collection("comments").doc("c_root").update({
+      likesCount: 99,
+      dislikesCount: 0,
+      likedByUids: [BOB_UID],
+      dislikedByUids: [],
+    })
+  );
+});
+
+test("Saved post tags allow owner-only updates and enforce max 10 tags", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+
+  // Alice saves a post with initial tags
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("saved_posts").doc("post_fav_1").set({
+      userId: ALICE_UID,
+      postId: "post_fav_1",
+      tags: ["travel", "favorites"],
+      createdAt: now,
+    })
+  );
+
+  // Alice updates tags
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("saved_posts").doc("post_fav_1").update({
+      tags: ["travel", "sunset", "favorites"],
+    })
+  );
+
+  // Bob cannot update Alice's saved post tags
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("saved_posts").doc("post_fav_1").update({
+      tags: ["hacked"],
+    })
+  );
+
+  // Alice cannot exceed 10 tags
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("saved_posts").doc("post_fav_1").update({
+      tags: ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t9", "t10", "t11"],
+    })
+  );
+});
+
+
+
 

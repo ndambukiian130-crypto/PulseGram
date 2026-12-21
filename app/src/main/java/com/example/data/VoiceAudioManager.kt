@@ -21,7 +21,8 @@ data class VoiceRecordingState(
     val elapsedSec: Int = 0,
     val maxDurationSec: Int = MediaBudget.VOICE_MAX_DURATION_SEC,
     val recordedBytes: Long = 0L,
-    val maxBytes: Long = MediaBudget.VOICE_RECORDER_MAX_FILE_BYTES
+    val maxBytes: Long = MediaBudget.VOICE_RECORDER_MAX_FILE_BYTES,
+    val amplitudes: List<Float> = emptyList()
 )
 
 val VOICE_PLAYBACK_SPEEDS: List<Float> = listOf(1.0f, 1.5f, 2.0f)
@@ -112,9 +113,15 @@ class VoiceAudioManager(
             recorder = mr
             recordingFile = outFile
             recordingStartMs = System.currentTimeMillis()
-            _recordingState.value = VoiceRecordingState(isRecording = true, elapsedSec = 0, recordedBytes = 0L)
+            _recordingState.value = VoiceRecordingState(
+                isRecording = true,
+                elapsedSec = 0,
+                recordedBytes = 0L,
+                amplitudes = emptyList()
+            )
 
             recordingTickerJob = scope.launch(Dispatchers.Main) {
+                val ampBuffer = ArrayDeque<Float>(MAX_WAVEFORM_SAMPLES)
                 while (isActive && _recordingState.value.isRecording) {
                     val elapsed = ((System.currentTimeMillis() - recordingStartMs) / 1000L).toInt()
                     val currentBytes = try {
@@ -122,10 +129,22 @@ class VoiceAudioManager(
                     } catch (_: Exception) {
                         0L
                     }
+                    val rawAmp = try {
+                        mr.maxAmplitude
+                    } catch (_: Exception) {
+                        0
+                    }
+                    val normalizedAmp = kotlin.math.sqrt((rawAmp / 18000f).coerceIn(0f, 1f))
+                        .coerceIn(0.10f, 1f)
+                    if (ampBuffer.size >= MAX_WAVEFORM_SAMPLES) {
+                        ampBuffer.removeFirst()
+                    }
+                    ampBuffer.addLast(normalizedAmp)
                     _recordingState.value = VoiceRecordingState(
                         isRecording = true,
                         elapsedSec = elapsed.coerceAtMost(MediaBudget.VOICE_MAX_DURATION_SEC),
-                        recordedBytes = currentBytes
+                        recordedBytes = currentBytes,
+                        amplitudes = ampBuffer.toList()
                     )
                     // Proactively auto-stop with MP4 moov-atom margin so high-bitrate OEM encoders never overshoot
                     if (elapsed >= MediaBudget.VOICE_MAX_DURATION_SEC ||
@@ -137,7 +156,7 @@ class VoiceAudioManager(
                         }
                         break
                     }
-                    delay(200L)
+                    delay(100L)
                 }
             }
         } catch (e: Exception) {
@@ -281,6 +300,25 @@ class VoiceAudioManager(
         }
     }
 
+    fun seekPlayback(messageId: String, fraction: Float) {
+        val clamped = fraction.coerceIn(0f, 1f)
+        val current = _playbackState.value
+        val mp = mediaPlayer ?: return
+        if (current.activeMessageId != messageId) return
+        try {
+            val durMs = mp.duration.coerceAtLeast(1)
+            val targetMs = (clamped * durMs).toInt().coerceIn(0, durMs)
+            mp.seekTo(targetMs)
+            val totalSec = (durMs / 1000).coerceAtLeast(current.totalSec.coerceAtLeast(1))
+            _playbackState.value = current.copy(
+                progressFraction = clamped,
+                currentSec = (targetMs / 1000).coerceIn(0, totalSec),
+                totalSec = totalSec
+            )
+        } catch (_: Exception) {
+        }
+    }
+
     fun cyclePlaybackSpeed(): Float {
         val currentIdx = VOICE_PLAYBACK_SPEEDS.indexOfFirst { it == preferredSpeed }
         val nextSpeed = VOICE_PLAYBACK_SPEEDS[(currentIdx + 1) % VOICE_PLAYBACK_SPEEDS.size]
@@ -384,5 +422,9 @@ class VoiceAudioManager(
     fun release() {
         cancelRecording()
         stopPlayback()
+    }
+
+    companion object {
+        private const val MAX_WAVEFORM_SAMPLES = 28
     }
 }

@@ -64,6 +64,7 @@
       "properties": {
         "userId": { "type": "string" },
         "postId": { "type": "string" },
+        "tags": { "type": "array" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["userId", "postId", "createdAt"]
@@ -195,7 +196,15 @@
         "authorId": { "type": "string" },
         "authorName": { "type": "string" },
         "authorHandle": { "type": "string" },
+        "authorAvatarBase64": { "type": "string" },
         "text": { "type": "string" },
+        "replyToCommentId": { "type": "string" },
+        "replyToAuthorName": { "type": "string" },
+        "rootCommentId": { "type": "string" },
+        "likesCount": { "type": "integer" },
+        "dislikesCount": { "type": "integer" },
+        "likedByUids": { "type": "array" },
+        "dislikedByUids": { "type": "array" },
         "discoverable": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" }
       },
@@ -218,6 +227,11 @@
         "caption": { "type": "string" },
         "viewerIds": { "type": "array" },
         "viewerNames": { "type": "array" },
+        "viewerTimestamps": { "type": "object" },
+        "reactions": { "type": "object" },
+        "pollQuestion": { "type": "string" },
+        "pollOptions": { "type": "array" },
+        "pollVotes": { "type": "object" },
         "discoverable": { "type": "boolean" },
         "expiresAtMs": { "type": "integer" },
         "createdAt": { "type": "string", "format": "date-time" },

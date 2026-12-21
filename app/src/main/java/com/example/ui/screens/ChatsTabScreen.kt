@@ -106,6 +106,8 @@ import com.example.ui.components.PulseAvatar
 import com.example.ui.components.StatusStrip
 import com.example.ui.components.StoryRingState
 import com.example.ui.components.formatTimeHHMM
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -138,7 +140,8 @@ fun ChatsTabScreen(
     onStartDirectChat: (PublicProfile) -> Unit,
     onCreateGroupChat: (groupName: String, members: List<PublicProfile>, groupAvatarBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
-    onOpenAuthorStatuses: (String) -> Unit
+    onOpenAuthorStatuses: (String) -> Unit,
+    onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
     val focusManager = LocalFocusManager.current
@@ -215,12 +218,26 @@ fun ChatsTabScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
+        var isRefreshing by remember { mutableStateOf(false) }
+        val coroutineScope = rememberCoroutineScope()
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                coroutineScope.launch {
+                    isRefreshing = true
+                    onRefresh()
+                    delay(600L)
+                    isRefreshing = false
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 88.dp)
+                .padding(innerPadding)
         ) {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 88.dp)
+            ) {
             item(key = "header") {
                 Column(
                     modifier = Modifier
@@ -728,6 +745,7 @@ fun ChatsTabScreen(
                         )
                     }
                 }
+            }
             }
         }
     }
@@ -1549,3 +1567,5 @@ private fun highlightKeyword(
         }
     }
 }
+
+

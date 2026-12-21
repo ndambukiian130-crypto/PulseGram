@@ -35,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,6 +46,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.contentDescription
@@ -270,7 +272,8 @@ fun PulseMediaImage(
     imageBase64: String,
     contentDescription: String,
     modifier: Modifier = Modifier,
-    contentScale: ContentScale = ContentScale.Crop
+    contentScale: ContentScale = ContentScale.Crop,
+    colorFilter: androidx.compose.ui.graphics.ColorFilter? = null
 ) {
     val decodedBitmap = remember(imageBase64) {
         ImageUtils.decodeBase64Image(imageBase64)
@@ -281,6 +284,7 @@ fun PulseMediaImage(
             bitmap = decodedBitmap,
             contentDescription = contentDescription,
             contentScale = contentScale,
+            colorFilter = colorFilter,
             modifier = modifier
         )
     } else {
@@ -411,30 +415,49 @@ fun StatusStrip(
 fun MessageStatusCheckmarks(
     status: String,
     forceSentOnly: Boolean = false,
+    seenBy: Map<String, Long> = emptyMap(),
+    senderId: String = "",
     modifier: Modifier = Modifier
 ) {
     val pulseColors = LocalPulseColors.current
-    val parsed = if (forceSentOnly) MessageDeliveryStatus.SENT else MessageDeliveryStatus.fromWire(status)
-    when (parsed) {
-        MessageDeliveryStatus.SENT -> Icon(
-            imageVector = Icons.Filled.Check,
-            contentDescription = "Sent",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = modifier.size(16.dp)
-        )
-        MessageDeliveryStatus.DELIVERED -> Icon(
-            imageVector = Icons.Filled.DoneAll,
-            contentDescription = "Delivered",
-            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = modifier.size(16.dp)
-        )
-        MessageDeliveryStatus.SEEN -> Icon(
-            imageVector = Icons.Filled.DoneAll,
-            contentDescription = "Seen",
-            tint = pulseColors.seenBlue,
-            modifier = modifier.size(16.dp)
-        )
+    val hasOtherReader = seenBy.isNotEmpty() && (
+        senderId.isBlank() || seenBy.keys.any { it != senderId }
+    )
+    val parsed = when {
+        forceSentOnly -> MessageDeliveryStatus.SENT
+        hasOtherReader -> MessageDeliveryStatus.SEEN
+        else -> MessageDeliveryStatus.fromWire(status)
     }
+    val isSeen = parsed == MessageDeliveryStatus.SEEN
+    val iconTint by androidx.compose.animation.animateColorAsState(
+        targetValue = if (isSeen) pulseColors.seenBlue else MaterialTheme.colorScheme.onSurfaceVariant,
+        animationSpec = androidx.compose.animation.core.tween(durationMillis = 220),
+        label = "receipt_tint"
+    )
+    val iconScale by androidx.compose.animation.core.animateFloatAsState(
+        targetValue = if (isSeen) 1.08f else 1f,
+        animationSpec = androidx.compose.animation.core.spring(
+            dampingRatio = 0.55f,
+            stiffness = androidx.compose.animation.core.Spring.StiffnessMedium
+        ),
+        label = "receipt_scale"
+    )
+    Icon(
+        imageVector = if (parsed == MessageDeliveryStatus.SENT) Icons.Filled.Check else Icons.Filled.DoneAll,
+        contentDescription = when (parsed) {
+            MessageDeliveryStatus.SENT -> "Sent"
+            MessageDeliveryStatus.DELIVERED -> "Delivered"
+            MessageDeliveryStatus.SEEN -> "Read"
+        },
+        tint = iconTint,
+        modifier = modifier
+            .size(16.dp)
+            .graphicsLayer {
+                scaleX = iconScale
+                scaleY = iconScale
+            }
+            .testTag("message_status_checkmark")
+    )
 }
 
 @Composable

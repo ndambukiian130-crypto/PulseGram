@@ -3,7 +3,11 @@ package com.example.data
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
+import android.graphics.ColorMatrix
+import android.graphics.ColorMatrixColorFilter
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.media.ExifInterface
 import android.net.Uri
 import android.os.Build
@@ -137,74 +141,125 @@ object ImageUtils {
                 oriented
             }
 
-            val webp = webpFormat()
-            val output = ByteArrayOutputStream()
-            var chosenBytes: ByteArray? = null
-
-            // Phase 1: Preserve maximum resolution and binary-search the highest crisp WebP quality
-            // that fits within the exact Base64 cap. Step down resolution smoothly only when needed.
-            var keepScaling = true
-            while (keepScaling) {
-                val bestAtScale = findHighestQualityUnderLimit(
-                    bitmap = workingBitmap,
-                    format = webp,
-                    lowQ = minQuality,
-                    highQ = initialQuality,
-                    maxRawBytes = maxRawBytes,
-                    output = output
-                )
-                if (bestAtScale != null) {
-                    chosenBytes = bestAtScale
-                    break
-                }
-
-                val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
-                if (currentMaxSide <= minDimension) {
-                    keepScaling = false
-                } else {
-                    val nextTarget = (currentMaxSide * 0.85f).roundToInt().coerceAtLeast(minDimension)
-                    val factor = nextTarget.toFloat() / currentMaxSide.toFloat()
-                    val resized = scaleBitmap(workingBitmap, factor)
-                    if (resized !== workingBitmap) workingBitmap.recycle()
-                    workingBitmap = resized
-                }
-            }
-
-            // Phase 2: Guaranteed upper-bound fallback for extreme high-entropy/noisy images.
-            // Compares WebP lossy and JPEG at progressively tighter quality/size until strictly <= cap.
-            if (chosenBytes == null) {
-                val emergencyQualities = intArrayOf(34, 26, 18, 12)
-                outer@ while (true) {
-                    for (q in emergencyQualities) {
-                        val candidate = encodeSmallerFormat(workingBitmap, webp, q, output)
-                        if (candidate.size <= maxRawBytes) {
-                            chosenBytes = candidate
-                            break@outer
-                        }
-                    }
-                    val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
-                    if (currentMaxSide <= 48) {
-                        val lastTry = encodeSmallerFormat(workingBitmap, webp, 10, output)
-                        chosenBytes = lastTry
-                        break
-                    }
-                    val nextBitmap = scaleBitmap(workingBitmap, 0.80f)
-                    if (nextBitmap === workingBitmap) {
-                        chosenBytes = encodeSmallerFormat(workingBitmap, webp, 10, output)
-                        break
-                    }
-                    workingBitmap.recycle()
-                    workingBitmap = nextBitmap
-                }
-            }
-
-            workingBitmap.recycle()
-
-            val encoded = Base64.encodeToString(chosenBytes, Base64.NO_WRAP)
-            if (encoded.length > maxBase64Chars) null else encoded
+            val encoded = encodeBitmapWithinBudget(
+                bitmap = workingBitmap,
+                initialQuality = initialQuality,
+                minQuality = minQuality,
+                minDimension = minDimension,
+                maxBase64Chars = maxBase64Chars
+            )
+            encoded
         } catch (_: Exception) {
             null
         }
+    }
+
+    /**
+     * Bakes a 4x5 Android color matrix (such as a [PhotoFilter] preset) directly into
+     * a Base64-encoded image while strictly enforcing the [preset] byte budget.
+     */
+    suspend fun applyColorMatrixToBase64(
+        sourceBase64: String,
+        matrixValues: FloatArray,
+        preset: ImagePreset = ImagePreset.POST_PHOTO
+    ): String? = withContext(Dispatchers.IO) {
+        if (sourceBase64.isBlank()) return@withContext null
+        try {
+            val rawBytes = Base64.decode(sourceBase64, Base64.DEFAULT)
+            val src = BitmapFactory.decodeByteArray(rawBytes, 0, rawBytes.size) ?: return@withContext null
+            val config = Bitmap.Config.ARGB_8888
+            val filtered = Bitmap.createBitmap(src.width, src.height, config)
+            val canvas = Canvas(filtered)
+            val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+                colorFilter = ColorMatrixColorFilter(ColorMatrix(matrixValues))
+            }
+            canvas.drawBitmap(src, 0f, 0f, paint)
+            src.recycle()
+
+            encodeBitmapWithinBudget(
+                bitmap = filtered,
+                initialQuality = preset.initialQuality,
+                minQuality = preset.minQuality,
+                minDimension = preset.minDimension,
+                maxBase64Chars = preset.maxBase64Chars
+            )
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun encodeBitmapWithinBudget(
+        bitmap: Bitmap,
+        initialQuality: Int,
+        minQuality: Int,
+        minDimension: Int,
+        maxBase64Chars: Int
+    ): String? {
+        val maxRawBytes = MediaBudget.maxRawBytesForBase64(maxBase64Chars)
+        if (maxRawBytes <= 0) {
+            bitmap.recycle()
+            return null
+        }
+        var workingBitmap = bitmap
+        val webp = webpFormat()
+        val output = ByteArrayOutputStream()
+        var chosenBytes: ByteArray? = null
+
+        var keepScaling = true
+        while (keepScaling) {
+            val bestAtScale = findHighestQualityUnderLimit(
+                bitmap = workingBitmap,
+                format = webp,
+                lowQ = minQuality,
+                highQ = initialQuality,
+                maxRawBytes = maxRawBytes,
+                output = output
+            )
+            if (bestAtScale != null) {
+                chosenBytes = bestAtScale
+                break
+            }
+
+            val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
+            if (currentMaxSide <= minDimension) {
+                keepScaling = false
+            } else {
+                val nextTarget = (currentMaxSide * 0.85f).roundToInt().coerceAtLeast(minDimension)
+                val factor = nextTarget.toFloat() / currentMaxSide.toFloat()
+                val resized = scaleBitmap(workingBitmap, factor)
+                if (resized !== workingBitmap) workingBitmap.recycle()
+                workingBitmap = resized
+            }
+        }
+
+        if (chosenBytes == null) {
+            val emergencyQualities = intArrayOf(34, 26, 18, 12)
+            outer@ while (true) {
+                for (q in emergencyQualities) {
+                    val candidate = encodeSmallerFormat(workingBitmap, webp, q, output)
+                    if (candidate.size <= maxRawBytes) {
+                        chosenBytes = candidate
+                        break@outer
+                    }
+                }
+                val currentMaxSide = max(workingBitmap.width, workingBitmap.height)
+                if (currentMaxSide <= 48) {
+                    chosenBytes = encodeSmallerFormat(workingBitmap, webp, 10, output)
+                    break
+                }
+                val nextBitmap = scaleBitmap(workingBitmap, 0.80f)
+                if (nextBitmap === workingBitmap) {
+                    chosenBytes = encodeSmallerFormat(workingBitmap, webp, 10, output)
+                    break
+                }
+                workingBitmap.recycle()
+                workingBitmap = nextBitmap
+            }
+        }
+
+        workingBitmap.recycle()
+        val encoded = Base64.encodeToString(chosenBytes, Base64.NO_WRAP)
+        return if (encoded.length > maxBase64Chars) null else encoded
     }
 
     private fun readExifOrientation(context: Context, uri: Uri): Int = try {

@@ -172,12 +172,26 @@ data class ChatMessage(
     val callType: String = "",
     val callStatus: String = "",
     val callId: String = "",
+    val locationLat: Double = 0.0,
+    val locationLng: Double = 0.0,
+    val locationAccuracyM: Double = 0.0,
+    val locationLabel: String = "",
+    val locationLiveUntilMs: Long = 0L,
+    val locationUpdatedAtMs: Long = 0L,
+    val locationActive: Boolean = false,
     val disappearAfterSec: Long = 0L,
     val expiresAtMs: Long = 0L,
     val deleted: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val isLocationMessage: Boolean
+        get() = messageType == "location" && !deleted
+
+    fun isLiveLocationActive(nowMs: Long = System.currentTimeMillis()): Boolean {
+        return isLocationMessage && locationActive && locationLiveUntilMs > nowMs
+    }
+}
 
 @Keep
 @IgnoreExtraProperties
@@ -300,6 +314,7 @@ data class PostComment(
     val text: String = "",
     val replyToCommentId: String = "",
     val replyToAuthorName: String = "",
+    val rootCommentId: String = "",
     val likesCount: Long = 0L,
     val dislikesCount: Long = 0L,
     val likedByUids: List<String> = emptyList(),
@@ -326,11 +341,17 @@ data class StatusStory(
     val viewerNames: List<String> = emptyList(),
     val viewerTimestamps: Map<String, Long> = emptyMap(),
     val reactions: Map<String, String> = emptyMap(),
+    val pollQuestion: String = "",
+    val pollOptions: List<String> = emptyList(),
+    val pollVotes: Map<String, Long> = emptyMap(),
     val discoverable: Boolean = true,
     val expiresAtMs: Long = 0L,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val hasPoll: Boolean
+        get() = pollQuestion.isNotBlank() && pollOptions.size >= 2
+}
 
 @Keep
 @IgnoreExtraProperties

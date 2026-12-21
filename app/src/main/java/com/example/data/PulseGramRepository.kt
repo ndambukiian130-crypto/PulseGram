@@ -116,7 +116,7 @@ class PulseGramRepository(
         )
     }
 
-    fun observeSavedPostIds(userId: String): Flow<Set<String>> = flow {
+    fun observeSavedPostsTags(userId: String): Flow<Map<String, List<String>>> = flow {
         val uid = requireUserId()
         check(uid == userId)
         val path = "users/$uid/saved_posts"
@@ -124,10 +124,23 @@ class PulseGramRepository(
             db.collection("users").document(uid).collection("saved_posts")
                 .limit(300)
                 .snapshots()
-                .map { snap -> snap.documents.map { it.id }.toSet() }
+                .map { snap ->
+                    snap.documents.associate { doc ->
+                        val rawTags = (doc.get("tags") as? List<*>)
+                            ?.mapNotNull { (it as? String)?.trim()?.lowercase()?.take(24) }
+                            ?.filter { it.isNotEmpty() }
+                            ?.distinct()
+                            ?.take(10)
+                            .orEmpty()
+                        doc.id to rawTags
+                    }
+                }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
     }
+
+    fun observeSavedPostIds(userId: String): Flow<Set<String>> =
+        observeSavedPostsTags(userId).map { it.keys }
 
     fun observeChats(userId: String): Flow<List<ChatThread>> = flow {
         val uid = requireUserId()
@@ -1504,7 +1517,7 @@ class PulseGramRepository(
             val messagesToMarkSeen = if (!myGhostMode) {
                 currentMessages
                     .filter { it.senderId != uid && (it.status != "seen" || uid !in it.seenBy) }
-                    .take(40)
+                    .take(100)
             } else {
                 emptyList()
             }
@@ -1576,7 +1589,13 @@ class PulseGramRepository(
         statusReplyRef: String? = null,
         forwarded: Boolean = false,
         disappearAfterSec: Long? = null,
-        clientMessageId: String? = null
+        clientMessageId: String? = null,
+        locationLat: Double? = null,
+        locationLng: Double? = null,
+        locationAccuracyM: Double? = null,
+        locationLabel: String? = null,
+        locationLiveUntilMs: Long? = null,
+        locationActive: Boolean? = null
     ): Result<String> {
         var docPath = "chats/${chat.id}/messages"
         return try {
@@ -1584,7 +1603,8 @@ class PulseGramRepository(
             val trimmed = text.trim()
             val hasAudio = !audioBase64.isNullOrBlank() || !audioUrl.isNullOrBlank()
             val hasFile = !fileBase64.isNullOrBlank()
-            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio || hasFile) {
+            val hasLocation = locationLat != null && locationLng != null
+            require(trimmed.isNotEmpty() || !imageBase64.isNullOrBlank() || hasAudio || hasFile || hasLocation) {
                 "Cannot send empty message"
             }
 
@@ -1704,6 +1724,13 @@ class PulseGramRepository(
                 "seenBy" to emptyMap<String, Long>(),
                 "starredBy" to emptyMap<String, Long>(),
                 "forwarded" to if (forwarded) true else null,
+                "locationLat" to if (hasLocation) locationLat!!.coerceIn(-90.0, 90.0) else null,
+                "locationLng" to if (hasLocation) locationLng!!.coerceIn(-180.0, 180.0) else null,
+                "locationAccuracyM" to if (hasLocation) (locationAccuracyM ?: 0.0).coerceIn(0.0, 50000.0) else null,
+                "locationLabel" to if (hasLocation) locationLabel?.trim()?.takeIf { it.isNotBlank() }?.take(120) else null,
+                "locationLiveUntilMs" to if (hasLocation) (locationLiveUntilMs ?: 0L).coerceAtLeast(0L) else null,
+                "locationUpdatedAtMs" to if (hasLocation) System.currentTimeMillis() else null,
+                "locationActive" to if (hasLocation) (locationActive == true) else null,
                 "disappearAfterSec" to if (effectiveTtl > 0L) effectiveTtl else null,
                 "expiresAtMs" to if (expiresAtMs > 0L) expiresAtMs else null,
                 "deleted" to false,
@@ -1713,6 +1740,7 @@ class PulseGramRepository(
 
             val rawPreviewPlain = when {
                 trimmed.isNotEmpty() -> trimmed
+                hasLocation -> if (locationActive == true) "Live location" else "Shared location"
                 hasAudio -> "Voice note (${(audioDurationSec ?: 1L)}s)"
                 !imageBase64.isNullOrBlank() -> "Photo"
                 hasFile -> when (messageType) {
@@ -1759,6 +1787,62 @@ class PulseGramRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateLiveLocationMessage(
+        chatId: String,
+        messageId: String,
+        lat: Double,
+        lng: Double,
+        accuracyM: Double
+    ): Result<Unit> {
+        val docPath = "chats/$chatId/messages/$messageId"
+        return try {
+            requireUserId()
+            db.collection("chats").document(chatId)
+                .collection("messages").document(messageId)
+                .update(
+                    mapOf(
+                        "locationLat" to lat.coerceIn(-90.0, 90.0),
+                        "locationLng" to lng.coerceIn(-180.0, 180.0),
+                        "locationAccuracyM" to accuracyM.coerceIn(0.0, 50000.0),
+                        "locationUpdatedAtMs" to System.currentTimeMillis(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun stopLiveLocationMessage(
+        chatId: String,
+        messageId: String
+    ): Result<Unit> {
+        val docPath = "chats/$chatId/messages/$messageId"
+        return try {
+            requireUserId()
+            db.collection("chats").document(chatId)
+                .collection("messages").document(messageId)
+                .update(
+                    mapOf(
+                        "locationActive" to false,
+                        "locationLiveUntilMs" to 0L,
+                        "locationUpdatedAtMs" to System.currentTimeMillis(),
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
             Result.failure(e)
         }
     }
@@ -2005,6 +2089,28 @@ class PulseGramRepository(
         }
     }
 
+    suspend fun updateSavedPostTags(postId: String, tags: List<String>): Result<List<String>> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/saved_posts/$postId"
+        return try {
+            val uid = requireUserId()
+            val normalized = tags
+                .map { it.trim().removePrefix("#").lowercase().take(24) }
+                .filter { it.isNotEmpty() }
+                .distinct()
+                .take(10)
+            val savedRef = db.collection("users").document(uid)
+                .collection("saved_posts").document(postId)
+            docPath = savedRef.path
+            savedRef.update("tags", normalized).await()
+            Result.success(normalized)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
     suspend fun getPostById(postId: String): Result<FeedPost?> {
         val cleanId = postId.trim()
         if (cleanId.isEmpty()) return Result.success(null)
@@ -2079,7 +2185,8 @@ class PulseGramRepository(
         profile: PublicProfile,
         text: String,
         replyToCommentId: String = "",
-        replyToAuthorName: String = ""
+        replyToAuthorName: String = "",
+        rootCommentId: String = ""
     ): Result<Unit> {
         var docPath = "posts/${post.id}/comments"
         return try {
@@ -2115,13 +2222,16 @@ class PulseGramRepository(
             if (replyToAuthorName.isNotBlank()) {
                 payload["replyToAuthorName"] = replyToAuthorName.take(80)
             }
+            if (rootCommentId.isNotBlank()) {
+                payload["rootCommentId"] = rootCommentId.take(128)
+            }
 
             val batch = db.batch()
             batch.set(commentRef, payload)
             batch.update(
                 postRef,
                 mapOf(
-                    "commentsCount" to post.commentsCount + 1L,
+                    "commentsCount" to FieldValue.increment(1L),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )
             )
@@ -2142,13 +2252,21 @@ class PulseGramRepository(
         gradientIndex: Int,
         fontStyleIndex: Int,
         imageBase64: String?,
-        caption: String
+        caption: String,
+        pollQuestion: String = "",
+        pollOptions: List<String> = emptyList()
     ): Result<Unit> {
         var docPath = "statuses"
         return try {
             val uid = requireUserId()
+            val cleanPollQuestion = pollQuestion.trim().take(140)
+            val cleanPollOptions = pollOptions
+                .map { it.trim().take(60) }
+                .filter { it.isNotBlank() }
+                .take(4)
+            val hasValidPoll = cleanPollQuestion.isNotBlank() && cleanPollOptions.size >= 2
             if (textStatus) {
-                require(textContent.isNotBlank()) { "Status message cannot be empty" }
+                require(textContent.isNotBlank() || hasValidPoll) { "Status message cannot be empty" }
             } else {
                 require(!imageBase64.isNullOrBlank()) { "Please pick an image for your status" }
             }
@@ -2162,10 +2280,10 @@ class PulseGramRepository(
             MediaBudget.assertWithinDocumentSafetyLimit(
                 label = "Status image",
                 mediaFields = listOf(safeAvatar, cleanStatusImage),
-                textFields = listOf(textContent.trim().take(350), caption.trim().take(240))
+                textFields = listOf(textContent.trim().take(350), caption.trim().take(240), cleanPollQuestion) + cleanPollOptions
             )
             val now = System.currentTimeMillis()
-            val payload = mapOf(
+            val payload = mutableMapOf<String, Any>(
                 "authorId" to uid,
                 "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
                 "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
@@ -2185,6 +2303,11 @@ class PulseGramRepository(
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
+            if (hasValidPoll) {
+                payload["pollQuestion"] = cleanPollQuestion
+                payload["pollOptions"] = cleanPollOptions
+                payload["pollVotes"] = emptyMap<String, Long>()
+            }
             ref.set(payload).await()
             Result.success(Unit)
         } catch (e: CancellationException) {
@@ -2274,6 +2397,54 @@ class PulseGramRepository(
                     ref,
                     mapOf(
                         "reactions" to current,
+                        "updatedAt" to FieldValue.serverTimestamp()
+                    )
+                )
+            }.await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun voteOnStatusPoll(
+        statusId: String,
+        optionIndex: Int
+    ): Result<Unit> {
+        var docPath = "statuses/$statusId"
+        return try {
+            val uid = requireUserId()
+            require(optionIndex in 0..3) { "Invalid poll option" }
+            val ref = db.collection("statuses").document(statusId)
+            docPath = ref.path
+            db.runTransaction { tx ->
+                val snap = tx.get(ref)
+                if (!snap.exists()) return@runTransaction
+                val options = (snap.get("pollOptions") as? List<*>).orEmpty().filterIsInstance<String>()
+                if (options.size < 2 || optionIndex !in options.indices) return@runTransaction
+                val rawVotes = snap.get("pollVotes") as? Map<*, *>
+                val currentVotes = mutableMapOf<String, Long>()
+                rawVotes?.forEach { (k, v) ->
+                    if (k is String && v is Number && k.isNotBlank()) {
+                        currentVotes[k] = v.toLong()
+                    }
+                }
+                val selected = optionIndex.toLong()
+                if (currentVotes[uid] == selected) {
+                    currentVotes.remove(uid)
+                } else {
+                    if (currentVotes.size >= 200 && uid !in currentVotes) {
+                        return@runTransaction
+                    }
+                    currentVotes[uid] = selected
+                }
+                tx.update(
+                    ref,
+                    mapOf(
+                        "pollVotes" to currentVotes,
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )

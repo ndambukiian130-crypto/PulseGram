@@ -14,6 +14,8 @@ class ThemePreferences(private val context: Context) {
     private val darkThemeKey = booleanPreferencesKey("dark_theme_enabled")
     private val biometricLockKey = booleanPreferencesKey("biometric_lock_enabled")
     private val ghostModeKey = booleanPreferencesKey("ghost_mode_enabled")
+    private val interactionSoundsKey = booleanPreferencesKey("interaction_sounds_enabled")
+    private val hapticFeedbackKey = booleanPreferencesKey("haptic_feedback_enabled")
     private val turnUrlKey = stringPreferencesKey("webrtc_turn_url")
     private val turnUsernameKey = stringPreferencesKey("webrtc_turn_username")
     private val turnCredentialKey = stringPreferencesKey("webrtc_turn_credential")
@@ -28,6 +30,14 @@ class ThemePreferences(private val context: Context) {
 
     val ghostModeFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
         prefs[ghostModeKey] ?: false
+    }
+
+    val interactionSoundsFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[interactionSoundsKey] ?: true
+    }
+
+    val hapticFeedbackFlow: Flow<Boolean> = context.dataStore.data.map { prefs ->
+        prefs[hapticFeedbackKey] ?: true
     }
 
     val callRelayConfigFlow: Flow<CallRelayConfig> = context.dataStore.data.map { prefs ->
@@ -53,6 +63,18 @@ class ThemePreferences(private val context: Context) {
     suspend fun setGhostMode(enabled: Boolean) {
         context.dataStore.edit { prefs ->
             prefs[ghostModeKey] = enabled
+        }
+    }
+
+    suspend fun setInteractionSounds(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[interactionSoundsKey] = enabled
+        }
+    }
+
+    suspend fun setHapticFeedback(enabled: Boolean) {
+        context.dataStore.edit { prefs ->
+            prefs[hapticFeedbackKey] = enabled
         }
     }
 

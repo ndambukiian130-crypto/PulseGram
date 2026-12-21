@@ -84,6 +84,8 @@ class PulseGramViewModel(
 
     private val appCtx = appContext.applicationContext
     private val voiceAudioManager = VoiceAudioManager(appCtx, viewModelScope)
+    private val locationShareManager = com.example.data.LocationShareManager(appCtx, viewModelScope)
+    private val feedbackEffects = com.example.data.FeedbackEffectsManager(appCtx, viewModelScope)
     val webRtcCallManager = WebRtcCallManager(appCtx)
 
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -106,6 +108,12 @@ class PulseGramViewModel(
 
     val ghostModeEnabled: StateFlow<Boolean> = themePreferences.ghostModeFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), false)
+
+    val interactionSoundsEnabled: StateFlow<Boolean> = themePreferences.interactionSoundsFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), true)
+
+    val hapticFeedbackEnabled: StateFlow<Boolean> = themePreferences.hapticFeedbackFlow
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), true)
 
     val callRelayConfig: StateFlow<CallRelayConfig> = themePreferences.callRelayConfigFlow
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), CallRelayConfig())
@@ -139,6 +147,7 @@ class PulseGramViewModel(
 
     val recordingState: StateFlow<VoiceRecordingState> = voiceAudioManager.recordingState
     val playbackState: StateFlow<VoicePlaybackState> = voiceAudioManager.playbackState
+    val activeLocationShare: StateFlow<com.example.data.ActiveLocationShare?> = locationShareManager.activeShare
 
     val icePhase: StateFlow<WebRtcIcePhase> = webRtcCallManager.icePhase
     val callDiagnosticNote: StateFlow<String> = webRtcCallManager.diagnosticNote
@@ -284,9 +293,14 @@ class PulseGramViewModel(
         followingIds.mapNotNull { uid -> profiles[uid] }.sortedBy { it.displayName.lowercase() }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
 
+    val savedPostTagsState: StateFlow<Map<String, List<String>>> =
+        repository.observeSavedPostsTags(currentUserId)
+            .catch { emit(emptyMap()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyMap())
+
     val savedPostIdsState: StateFlow<Set<String>> =
-        repository.observeSavedPostIds(currentUserId)
-            .catch { emit(emptySet()) }
+        savedPostTagsState
+            .map { it.keys }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
 
     val chatsState: StateFlow<UiState<List<ChatThread>>> =
@@ -579,6 +593,17 @@ class PulseGramViewModel(
                     }
                 }
                 .onFailure { emitToast(it.localizedMessage ?: "Unable to initialize workspace") }
+        }
+
+        viewModelScope.launch {
+            themePreferences.interactionSoundsFlow.collect { enabled ->
+                feedbackEffects.soundsEnabled = enabled
+            }
+        }
+        viewModelScope.launch {
+            themePreferences.hapticFeedbackFlow.collect { enabled ->
+                feedbackEffects.hapticsEnabled = enabled
+            }
         }
 
         // Sync Ghost Mode with Firestore private doc & ensure existing FCM token is published to /push_tokens
@@ -874,6 +899,12 @@ class PulseGramViewModel(
         }
     }
 
+    fun refreshData() {
+        viewModelScope.launch {
+            repository.ensureUserWorkspace()
+        }
+    }
+
     fun saveFcmToken(token: String) {
         val clean = token.trim().take(512)
         if (clean.isEmpty()) return
@@ -1058,6 +1089,26 @@ class PulseGramViewModel(
                 if (enabled) "Biometric App Lock enabled"
                 else "Biometric App Lock disabled"
             )
+        }
+    }
+
+    fun toggleInteractionSounds(enabled: Boolean) {
+        feedbackEffects.soundsEnabled = enabled
+        viewModelScope.launch {
+            themePreferences.setInteractionSounds(enabled)
+            if (enabled) {
+                feedbackEffects.playPreviewSound()
+            }
+        }
+    }
+
+    fun toggleHapticFeedback(enabled: Boolean) {
+        feedbackEffects.hapticsEnabled = enabled
+        viewModelScope.launch {
+            themePreferences.setHapticFeedback(enabled)
+            if (enabled) {
+                feedbackEffects.playPreviewHaptic()
+            }
         }
     }
 
@@ -1472,6 +1523,7 @@ class PulseGramViewModel(
                     replyToId = replyToId,
                     replyPreview = replyPreview
                 ).onSuccess {
+                    feedbackEffects.playMessageSent()
                     dispatchPushNotification(
                         chatId = chat.id,
                         participantIds = chat.participantIds,
@@ -1496,6 +1548,10 @@ class PulseGramViewModel(
             chatId = message.chatId,
             onError = { emitToast(it) }
         )
+    }
+
+    fun seekVoicePlayback(message: ChatMessage, fraction: Float) {
+        voiceAudioManager.seekPlayback(message.id, fraction)
     }
 
     fun cycleVoicePlaybackSpeed() {
@@ -2143,6 +2199,9 @@ class PulseGramViewModel(
         _pendingMessages.value = _pendingMessages.value.filterNot {
             it.localId == clientId || it.clientId == clientId
         } + pendingItem
+        if (explicitClientId == null) {
+            feedbackEffects.playMessageSent()
+        }
 
         viewModelScope.launch {
             var settled = false
@@ -2239,6 +2298,7 @@ class PulseGramViewModel(
                     replyPreview = replyPreview,
                     clientMessageId = clientId
                 ).onSuccess {
+                    feedbackEffects.playMessageSent()
                     dispatchPushNotification(
                         chatId = chat.id,
                         participantIds = chat.participantIds,
@@ -2255,6 +2315,99 @@ class PulseGramViewModel(
             } finally {
                 inFlightFileFingerprints.remove(fileKey)
             }
+        }
+    }
+
+    fun fetchCurrentLocation(onResult: (com.example.data.LiveCoords?) -> Unit) {
+        locationShareManager.fetchCurrentLocation(onResult)
+    }
+
+    fun sendLocationMessage(
+        chat: ChatThread,
+        coords: com.example.data.LiveCoords,
+        label: String,
+        liveDurationMinutes: Int,
+        replyToId: String? = null,
+        replyPreview: String? = null
+    ) {
+        val myProf = resolveMyPublicProfile()
+        val isLive = liveDurationMinutes > 0
+        val liveUntilMs = if (isLive) {
+            System.currentTimeMillis() + liveDurationMinutes.toLong() * 60_000L
+        } else {
+            0L
+        }
+        val summaryText = when {
+            label.isNotBlank() -> label.trim().take(120)
+            isLive -> "Live location (${liveDurationMinutes}m)"
+            else -> "Shared location"
+        }
+        val clientId = "loc_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        viewModelScope.launch {
+            repository.sendMessage(
+                chat = chat,
+                myProfile = myProf,
+                text = summaryText,
+                messageType = "location",
+                replyToId = replyToId,
+                replyPreview = replyPreview,
+                clientMessageId = clientId,
+                locationLat = coords.lat,
+                locationLng = coords.lng,
+                locationAccuracyM = coords.accuracyM,
+                locationLabel = label.trim().take(120),
+                locationLiveUntilMs = liveUntilMs,
+                locationActive = isLive
+            ).onSuccess { msgId ->
+                feedbackEffects.playMessageSent()
+                if (isLive) {
+                    locationShareManager.startLiveUpdates(
+                        chatId = chat.id,
+                        messageId = msgId,
+                        expiresAtMs = liveUntilMs,
+                        initialCoords = coords,
+                        onLocationUpdate = { updated ->
+                            viewModelScope.launch {
+                                repository.updateLiveLocationMessage(
+                                    chatId = chat.id,
+                                    messageId = msgId,
+                                    lat = updated.lat,
+                                    lng = updated.lng,
+                                    accuracyM = updated.accuracyM
+                                )
+                            }
+                        },
+                        onExpired = { cId, mId ->
+                            viewModelScope.launch {
+                                repository.stopLiveLocationMessage(cId, mId)
+                            }
+                        }
+                    )
+                    emitToast("Sharing live location for ${if (liveDurationMinutes >= 60) "${liveDurationMinutes / 60}h" else "${liveDurationMinutes}m"}")
+                } else {
+                    emitToast("Location shared")
+                }
+                dispatchPushNotification(
+                    chatId = chat.id,
+                    participantIds = chat.participantIds,
+                    senderName = myProf.displayName,
+                    preview = if (isLive) "Started sharing live location" else "Shared a location pin"
+                )
+            }.onFailure { err ->
+                emitToast(err.localizedMessage ?: "Failed to share location")
+            }
+        }
+    }
+
+    fun stopLiveLocationSharing(chatId: String, messageId: String) {
+        val current = locationShareManager.activeShare.value
+        if (current != null && current.chatId == chatId && current.messageId == messageId) {
+            locationShareManager.stopLiveUpdates(notifyCallback = false)
+        }
+        viewModelScope.launch {
+            repository.stopLiveLocationMessage(chatId, messageId)
+                .onSuccess { emitToast("Live location sharing stopped") }
+                .onFailure { emitToast(it.localizedMessage ?: "Could not stop location sharing") }
         }
     }
 
@@ -2439,6 +2592,12 @@ class PulseGramViewModel(
         val isCurrentlyLiked = currentUserId in post.likedByUids
         val isLiking = !isCurrentlyLiked
 
+        if (isLiking) {
+            feedbackEffects.playLikePost()
+        } else {
+            feedbackEffects.playUnlikeTick()
+        }
+
         viewModelScope.launch {
             repository.toggleLike(post)
                 .onSuccess {
@@ -2486,16 +2645,30 @@ class PulseGramViewModel(
         }
     }
 
+    fun updateSavedPostTags(postId: String, tags: List<String>) {
+        viewModelScope.launch {
+            repository.updateSavedPostTags(postId, tags)
+                .onSuccess { saved ->
+                    emitToast(
+                        if (saved.isEmpty()) "Tags cleared"
+                        else "Saved tags updated (${saved.size})"
+                    )
+                }
+                .onFailure { emitToast(it.localizedMessage ?: "Could not update tags") }
+        }
+    }
+
     fun addComment(
         post: FeedPost,
         text: String,
         replyToCommentId: String = "",
         replyToAuthorName: String = "",
+        rootCommentId: String = "",
         onDone: () -> Unit
     ) {
         viewModelScope.launch {
             val myProf = resolveMyPublicProfile()
-            repository.addComment(post, myProf, text, replyToCommentId, replyToAuthorName)
+            repository.addComment(post, myProf, text, replyToCommentId, replyToAuthorName, rootCommentId)
                 .onSuccess {
                     if (_olderPosts.value.isNotEmpty()) {
                         _olderPosts.value = _olderPosts.value.map { item ->
@@ -2567,6 +2740,8 @@ class PulseGramViewModel(
         fontStyleIndex: Int,
         imageBase64: String?,
         caption: String,
+        pollQuestion: String = "",
+        pollOptions: List<String> = emptyList(),
         onDone: () -> Unit
     ) {
         viewModelScope.launch {
@@ -2577,8 +2752,11 @@ class PulseGramViewModel(
                 gradientIndex = gradientIndex,
                 fontStyleIndex = fontStyleIndex,
                 imageBase64 = imageBase64,
-                caption = caption
+                caption = caption,
+                pollQuestion = pollQuestion,
+                pollOptions = pollOptions
             ).onSuccess {
+                feedbackEffects.playStoryPosted()
                 emitToast("Status posted for 24 hours")
                 onDone()
             }.onFailure {
@@ -2599,6 +2777,13 @@ class PulseGramViewModel(
         viewModelScope.launch {
             repository.toggleStatusReaction(status.id, emoji)
                 .onFailure { emitToast(it.localizedMessage ?: "Could not react to status") }
+        }
+    }
+
+    fun voteOnStatusPoll(status: StatusStory, optionIndex: Int) {
+        viewModelScope.launch {
+            repository.voteOnStatusPoll(status.id, optionIndex)
+                .onFailure { emitToast(it.localizedMessage ?: "Could not submit vote") }
         }
     }
 
@@ -2726,6 +2911,8 @@ class PulseGramViewModel(
         super.onCleared()
         stopWebRtcObservers()
         voiceAudioManager.release()
+        locationShareManager.release()
+        feedbackEffects.release()
         webRtcCallManager.release()
     }
 

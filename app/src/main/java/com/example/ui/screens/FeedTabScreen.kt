@@ -4,11 +4,13 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -30,11 +32,13 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddPhotoAlternate
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Bookmark
 import androidx.compose.material.icons.filled.BookmarkBorder
 import androidx.compose.material.icons.filled.ChatBubbleOutline
@@ -67,6 +71,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -88,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import com.example.data.FeedPost
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.PhotoFilter
 import com.example.data.PostComment
 import com.example.data.PublicProfile
 import com.example.data.StatusStory
@@ -96,6 +102,7 @@ import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.StatusStrip
 import com.example.ui.components.formatRelativeTimestamp
+import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -107,6 +114,8 @@ fun FeedTabScreen(
     statuses: List<StatusStory>,
     directory: List<PublicProfile>,
     savedPostIds: Set<String>,
+    savedPosts: List<FeedPost> = emptyList(),
+    savedPostTags: Map<String, List<String>> = emptyMap(),
     currentUserId: String,
     ghostModeEnabled: Boolean,
     activeComments: List<PostComment>,
@@ -116,20 +125,27 @@ fun FeedTabScreen(
     onDeletePost: (String) -> Unit,
     onOpenComments: (FeedPost) -> Unit,
     onCloseComments: () -> Unit,
-    onSubmitComment: (post: FeedPost, text: String, replyToCommentId: String, replyToAuthorName: String, onDone: () -> Unit) -> Unit = { _, _, _, _, _ -> },
+    onSubmitComment: (post: FeedPost, text: String, replyToCommentId: String, replyToAuthorName: String, rootCommentId: String, onDone: () -> Unit) -> Unit = { _, _, _, _, _, _ -> },
     onVoteComment: (post: FeedPost, comment: PostComment, isLike: Boolean) -> Unit = { _, _, _ -> },
     onCreatePost: (caption: String, location: String, imageBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit,
     onOpenUserProfile: (PublicProfile) -> Unit = {},
+    onOpenSavedPost: (FeedPost) -> Unit = {},
+    onUpdateSavedPostTags: (postId: String, tags: List<String>) -> Unit = { _, _ -> },
     hasMorePosts: Boolean = false,
     isLoadingMorePosts: Boolean = false,
-    onLoadMorePosts: () -> Unit = {}
+    onLoadMorePosts: () -> Unit = {},
+    onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
     val listState = rememberLazyListState()
     var showCreatePostSheet by remember { mutableStateOf(false) }
+    var showSavedSheet by remember { mutableStateOf(false) }
     var activeCommentPost by remember { mutableStateOf<FeedPost?>(null) }
+    val resolvedSavedPosts = remember(savedPosts, posts, savedPostIds) {
+        if (savedPosts.isNotEmpty()) savedPosts else posts.filter { it.id in savedPostIds }
+    }
     val directoryById = remember(directory, myProfile, currentUserId) {
         buildMap {
             directory.forEach { put(it.userId, it) }
@@ -163,13 +179,27 @@ fun FeedTabScreen(
             }
         }
     ) { innerPadding ->
-        LazyColumn(
-            state = listState,
+        var isRefreshing by remember { mutableStateOf(false) }
+        val coroutineScope = rememberCoroutineScope()
+        PullToRefreshBox(
+            isRefreshing = isRefreshing,
+            onRefresh = {
+                coroutineScope.launch {
+                    isRefreshing = true
+                    onRefresh()
+                    delay(600L)
+                    isRefreshing = false
+                }
+            },
             modifier = Modifier
                 .fillMaxSize()
-                .padding(innerPadding),
-            contentPadding = PaddingValues(bottom = 88.dp)
+                .padding(innerPadding)
         ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier.fillMaxSize(),
+                contentPadding = PaddingValues(bottom = 88.dp)
+            ) {
             item(key = "feed_header") {
                 Row(
                     modifier = Modifier
@@ -190,10 +220,43 @@ fun FeedTabScreen(
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
-                    GhostToggleChip(
-                        ghostModeEnabled = ghostModeEnabled,
-                        onToggle = onToggleGhostMode
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Surface(
+                            shape = RoundedCornerShape(20.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 48.dp)
+                                .clickable { showSavedSheet = true }
+                                .testTag("open_saved_collection_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (resolvedSavedPosts.isNotEmpty()) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                                    contentDescription = "Open saved posts collection",
+                                    tint = if (resolvedSavedPosts.isNotEmpty()) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "${resolvedSavedPosts.size}",
+                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                        GhostToggleChip(
+                            ghostModeEnabled = ghostModeEnabled,
+                            onToggle = onToggleGhostMode
+                        )
+                    }
                 }
             }
 
@@ -331,6 +394,7 @@ fun FeedTabScreen(
                     }
                 }
             }
+            }
         }
     }
 
@@ -346,321 +410,30 @@ fun FeedTabScreen(
     }
 
     activeCommentPost?.let { post ->
-        ModalBottomSheet(
-            onDismissRequest = {
+        ThreadedCommentsSheet(
+            post = post,
+            comments = activeComments,
+            directoryById = directoryById,
+            currentUserId = currentUserId,
+            onDismiss = {
                 activeCommentPost = null
                 onCloseComments()
             },
-            containerColor = MaterialTheme.colorScheme.surface
-        ) {
-            var commentInput by remember { mutableStateOf("") }
-            var replyingToComment by remember { mutableStateOf<PostComment?>(null) }
+            onSubmitComment = onSubmitComment,
+            onVoteComment = onVoteComment,
+            onOpenUserProfile = onOpenUserProfile
+        )
+    }
 
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = "Comments",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp),
-                    contentPadding = PaddingValues(vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    if (activeComments.isEmpty()) {
-                        item(key = "no_comments") {
-                            Text(
-                                text = "Be the first to leave a comment.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 24.dp)
-                            )
-                        }
-                    } else {
-                        val orderedComments = buildList {
-                            val childrenByParent = activeComments
-                                .filter { it.replyToCommentId.isNotBlank() }
-                                .groupBy { it.replyToCommentId }
-                            val topLevelIds = activeComments
-                                .filter { it.replyToCommentId.isBlank() }
-                                .map { it.id }
-                                .toSet()
-                            val emitted = mutableSetOf<String>()
-                            fun appendWithReplies(comment: PostComment, depth: Int) {
-                                if (!emitted.add(comment.id)) return
-                                add(comment to depth)
-                                childrenByParent[comment.id].orEmpty().forEach { child ->
-                                    appendWithReplies(child, (depth + 1).coerceAtMost(2))
-                                }
-                            }
-                            activeComments.filter { it.replyToCommentId.isBlank() || it.replyToCommentId !in topLevelIds && it.replyToCommentId !in emitted }
-                                .forEach { root ->
-                                    if (root.replyToCommentId.isBlank()) {
-                                        appendWithReplies(root, 0)
-                                    }
-                                }
-                            activeComments.forEach { orphan ->
-                                appendWithReplies(orphan, if (orphan.replyToCommentId.isNotBlank()) 1 else 0)
-                            }
-                        }
-
-                        items(orderedComments, key = { it.first.id }) { (c, depth) ->
-                            val isLiked = currentUserId in c.likedByUids
-                            val isDisliked = currentUserId in c.dislikedByUids
-                            val commenterProfile = directoryById[c.authorId] ?: PublicProfile(
-                                userId = c.authorId,
-                                displayName = c.authorName,
-                                username = c.authorHandle,
-                                avatarBase64 = c.authorAvatarBase64
-                            )
-                            val indentStart = (depth * 28).dp
-
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = indentStart),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                if (depth > 0) {
-                                    Box(
-                                        modifier = Modifier
-                                            .padding(end = 8.dp, top = 4.dp)
-                                            .width(2.dp)
-                                            .height(44.dp)
-                                            .clip(RoundedCornerShape(1.dp))
-                                            .background(MaterialTheme.colorScheme.outline.copy(alpha = 0.45f))
-                                    )
-                                }
-                                PulseAvatar(
-                                    name = c.authorName,
-                                    colorSeed = c.authorId,
-                                    avatarBase64 = directoryById[c.authorId]?.avatarBase64 ?: c.authorAvatarBase64,
-                                    size = if (depth > 0) 30.dp else 36.dp,
-                                    modifier = Modifier.clickable {
-                                        activeCommentPost = null
-                                        onCloseComments()
-                                        onOpenUserProfile(commenterProfile)
-                                    }
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "@${c.authorHandle}",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.clickable {
-                                                activeCommentPost = null
-                                                onCloseComments()
-                                                onOpenUserProfile(commenterProfile)
-                                            }
-                                        )
-                                        Text(
-                                            text = formatRelativeTimestamp(c.createdAt),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-
-                                    if (c.replyToAuthorName.isNotBlank()) {
-                                        Text(
-                                            text = "Replying to @${c.replyToAuthorName}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            modifier = Modifier.padding(vertical = 1.dp)
-                                        )
-                                    }
-
-                                    Spacer(modifier = Modifier.height(2.dp))
-                                    Text(
-                                        text = c.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-
-                                    // Comment Actions: Like, Dislike, Reply
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .padding(top = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        // Like
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable { onVoteComment(post, c, true) }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                                .testTag("comment_like_${c.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isLiked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
-                                                contentDescription = "Like comment",
-                                                tint = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            if (c.likesCount > 0) {
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = "${c.likesCount}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (isLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-
-                                        // Dislike
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable { onVoteComment(post, c, false) }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                                .testTag("comment_dislike_${c.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isDisliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
-                                                contentDescription = "Dislike comment",
-                                                tint = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            if (c.dislikesCount > 0) {
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text(
-                                                    text = "${c.dislikesCount}",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    color = if (isDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
-                                                )
-                                            }
-                                        }
-
-                                        // Reply
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clip(RoundedCornerShape(8.dp))
-                                                .clickable { replyingToComment = c }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                                .testTag("comment_reply_${c.id}")
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.Reply,
-                                                contentDescription = "Reply",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text(
-                                                text = "Reply",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // Reply preview banner
-                replyingToComment?.let { replyTarget ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Replying to @${replyTarget.authorHandle}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            IconButton(
-                                onClick = { replyingToComment = null },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Cancel reply",
-                                    modifier = Modifier.size(16.dp)
-                                )
-                            }
-                        }
-                    }
-                }
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = commentInput,
-                        onValueChange = { commentInput = it },
-                        placeholder = {
-                            Text(
-                                if (replyingToComment != null) "Reply to @${replyingToComment?.authorHandle}..."
-                                else "Add a comment..."
-                            )
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("comment_input")
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            if (commentInput.isNotBlank()) {
-                                onSubmitComment(
-                                    post,
-                                    commentInput,
-                                    replyingToComment?.id.orEmpty(),
-                                    replyingToComment?.authorHandle.orEmpty()
-                                ) {
-                                    commentInput = ""
-                                    replyingToComment = null
-                                }
-                            }
-                        },
-                        enabled = commentInput.isNotBlank()
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Post comment",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
-            }
-        }
+    if (showSavedSheet) {
+        SavedPostsCollectionSheet(
+            savedPosts = resolvedSavedPosts,
+            savedPostTags = savedPostTags,
+            onDismiss = { showSavedSheet = false },
+            onOpenPost = onOpenSavedPost,
+            onRemoveBookmark = { post -> onToggleSave(post, true) },
+            onUpdatePostTags = onUpdateSavedPostTags
+        )
     }
 }
 
@@ -821,11 +594,23 @@ fun FeedPostCard(
                 )
             }
             Spacer(modifier = Modifier.weight(1f))
-            IconButton(onClick = onSaveClick) {
+            val bookmarkScale by animateFloatAsState(
+                targetValue = if (isSaved) 1.15f else 1f,
+                animationSpec = spring(dampingRatio = 0.5f, stiffness = 500f),
+                label = "bookmark_bounce"
+            )
+            IconButton(
+                onClick = onSaveClick,
+                modifier = Modifier.testTag("bookmark_post_${post.id}")
+            ) {
                 Icon(
                     imageVector = if (isSaved) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
-                    contentDescription = "Save post",
-                    tint = if (isSaved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground
+                    contentDescription = if (isSaved) "Remove bookmark" else "Save post",
+                    tint = if (isSaved) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onBackground,
+                    modifier = Modifier.graphicsLayer {
+                        scaleX = bookmarkScale
+                        scaleY = bookmarkScale
+                    }
                 )
             }
         }
@@ -858,7 +643,11 @@ private fun CreatePostSheet(
     val scope = rememberCoroutineScope()
     var caption by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
-    var selectedBase64 by remember { mutableStateOf<String?>(null) }
+    var originalBase64 by remember { mutableStateOf<String?>(null) }
+    var filteredBase64 by remember { mutableStateOf<String?>(null) }
+    var appliedFilter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
+    var appliedIntensity by remember { mutableFloatStateOf(1f) }
+    var showFilterEditor by remember { mutableStateOf(false) }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -867,7 +656,11 @@ private fun CreatePostSheet(
             scope.launch {
                 val compressed = ImageUtils.compressUriToBase64(context, uri, ImagePreset.POST_PHOTO)
                 if (compressed != null) {
-                    selectedBase64 = compressed
+                    originalBase64 = compressed
+                    filteredBase64 = compressed
+                    appliedFilter = PhotoFilter.ORIGINAL
+                    appliedIntensity = 1f
+                    showFilterEditor = true
                 }
             }
         }
@@ -893,32 +686,93 @@ private fun CreatePostSheet(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(190.dp)
+                    .height(210.dp)
                     .clip(RoundedCornerShape(14.dp))
                     .clickable {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        if (originalBase64 != null) {
+                            showFilterEditor = true
+                        } else {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        }
                     }
             ) {
                 PulseMediaImage(
-                    imageBase64 = selectedBase64 ?: "",
+                    imageBase64 = filteredBase64 ?: "",
                     contentDescription = "Selected post photo",
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+                if (originalBase64 != null && appliedFilter != PhotoFilter.ORIGINAL) {
+                    Surface(
+                        shape = CircleShape,
+                        color = Color.Black.copy(alpha = 0.6f),
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                        modifier = Modifier
+                            .align(Alignment.TopStart)
+                            .padding(10.dp)
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.AutoAwesome,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = appliedFilter.label,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = Color.White
+                            )
+                        }
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(10.dp))
 
-            OutlinedButton(
-                onClick = {
-                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                },
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth()
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(if (selectedBase64 == null) "Choose Photo from Gallery" else "Change Selected Photo")
+                OutlinedButton(
+                    onClick = {
+                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                    },
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("pick_post_photo_button")
+                ) {
+                    Icon(Icons.Filled.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(if (originalBase64 == null) "Choose Photo" else "Change Photo", maxLines = 1)
+                }
+
+                if (originalBase64 != null) {
+                    OutlinedButton(
+                        onClick = { showFilterEditor = true },
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("edit_post_filter_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.AutoAwesome,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (appliedFilter == PhotoFilter.ORIGINAL) "Add Filter" else "Edit Filter",
+                            maxLines = 1
+                        )
+                    }
+                }
             }
 
             Spacer(modifier = Modifier.height(12.dp))
@@ -945,8 +799,8 @@ private fun CreatePostSheet(
             )
             Spacer(modifier = Modifier.height(14.dp))
             Button(
-                onClick = { onPublish(caption, location, selectedBase64) },
-                enabled = !selectedBase64.isNullOrBlank(),
+                onClick = { onPublish(caption, location, filteredBase64) },
+                enabled = !filteredBase64.isNullOrBlank(),
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
@@ -957,5 +811,21 @@ private fun CreatePostSheet(
             }
             Spacer(modifier = Modifier.height(20.dp))
         }
+    }
+
+    val sourceForFilter = originalBase64
+    if (showFilterEditor && sourceForFilter != null) {
+        PhotoFilterEditorScreen(
+            sourceBase64 = sourceForFilter,
+            initialFilter = appliedFilter,
+            initialIntensity = appliedIntensity,
+            onCancel = { showFilterEditor = false },
+            onApplyFilter = { nextBase64, filter, intensity ->
+                filteredBase64 = nextBase64
+                appliedFilter = filter
+                appliedIntensity = intensity
+                showFilterEditor = false
+            }
+        )
     }
 }

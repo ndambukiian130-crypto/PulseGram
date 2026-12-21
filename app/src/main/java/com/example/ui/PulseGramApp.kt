@@ -143,6 +143,7 @@ import com.example.ui.screens.ExploreTabScreen
 import com.example.ui.screens.FeedPostCard
 import com.example.ui.screens.FeedTabScreen
 import com.example.ui.screens.FullScreenStatusViewer
+import com.example.ui.screens.ThreadedCommentsSheet
 import com.example.ui.screens.ProfileTabScreen
 import com.example.ui.screens.StatusTabScreen
 import com.example.ui.screens.UserProfileSheet
@@ -259,6 +260,7 @@ private fun PulseGramMainHost(
     val followersProfiles by viewModel.followersProfilesState.collectAsStateWithLifecycle()
     val followingProfiles by viewModel.followingProfilesState.collectAsStateWithLifecycle()
     val savedPostIds by viewModel.savedPostIdsState.collectAsStateWithLifecycle()
+    val savedPostTags by viewModel.savedPostTagsState.collectAsStateWithLifecycle()
     val savedPosts by viewModel.savedPostsState.collectAsStateWithLifecycle()
     val chatsState by viewModel.chatsState.collectAsStateWithLifecycle()
     val postsState by viewModel.postsState.collectAsStateWithLifecycle()
@@ -269,6 +271,8 @@ private fun PulseGramMainHost(
     val isDarkTheme by viewModel.isDarkTheme.collectAsStateWithLifecycle()
     val ghostModeEnabled by viewModel.ghostModeEnabled.collectAsStateWithLifecycle()
     val biometricLockEnabled by viewModel.biometricLockEnabled.collectAsStateWithLifecycle()
+    val interactionSoundsEnabled by viewModel.interactionSoundsEnabled.collectAsStateWithLifecycle()
+    val hapticFeedbackEnabled by viewModel.hapticFeedbackEnabled.collectAsStateWithLifecycle()
     val lastPushRelayStatus by viewModel.lastPushRelayStatus.collectAsStateWithLifecycle()
     val callRelayConfig by viewModel.callRelayConfig.collectAsStateWithLifecycle()
     val blockedUsers by viewModel.blockedUsersState.collectAsStateWithLifecycle()
@@ -286,6 +290,7 @@ private fun PulseGramMainHost(
 
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
+    val activeLocationShare by viewModel.activeLocationShare.collectAsStateWithLifecycle()
     val activeCall by viewModel.activeCallSessionState.collectAsStateWithLifecycle()
     val icePhase by viewModel.icePhase.collectAsStateWithLifecycle()
     val callDiagnosticNote by viewModel.callDiagnosticNote.collectAsStateWithLifecycle()
@@ -531,8 +536,24 @@ private fun PulseGramMainHost(
                 },
                 onCancelVoiceRecording = { viewModel.cancelVoiceRecording() },
                 onToggleVoicePlayback = { msg -> viewModel.toggleVoicePlayback(msg) },
+                onSeekVoicePlayback = { msg, fraction -> viewModel.seekVoicePlayback(msg, fraction) },
                 onCycleVoiceSpeed = { viewModel.cycleVoicePlaybackSpeed() },
                 onCycleVoiceFilter = { viewModel.cycleVoiceFilter() },
+                activeLocationShare = activeLocationShare,
+                onFetchCurrentLocation = { cb -> viewModel.fetchCurrentLocation(cb) },
+                onSendLocation = { coords, label, durationMin, replyId, replyPreview ->
+                    viewModel.sendLocationMessage(
+                        chat = openChat,
+                        coords = coords,
+                        label = label,
+                        liveDurationMinutes = durationMin,
+                        replyToId = replyId,
+                        replyPreview = replyPreview
+                    )
+                },
+                onStopLiveLocation = { chatId, msgId ->
+                    viewModel.stopLiveLocationSharing(chatId, msgId)
+                },
                 onStartCall = { peer, isVideo -> viewModel.startCall(peer, isVideo) },
                 onToggleReaction = { msg, emoji -> viewModel.toggleReaction(openChat.id, msg, emoji) },
                 onToggleStarMessage = { msg -> viewModel.toggleStarMessage(openChat.id, msg) },
@@ -718,7 +739,8 @@ private fun PulseGramMainHost(
                                                 }
                                             },
                                             onAddStatusClick = { showCreateStatusModal = true },
-                                            onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId }
+                                            onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId },
+                                            onRefresh = { viewModel.refreshData() }
                                         )
 
                                         PulseTab.CALLS -> CallsTabScreen(
@@ -745,6 +767,8 @@ private fun PulseGramMainHost(
                                             statuses = statuses,
                                             directory = directory,
                                             savedPostIds = savedPostIds,
+                                            savedPosts = savedPosts,
+                                            savedPostTags = savedPostTags,
                                             currentUserId = currentUserId,
                                             ghostModeEnabled = ghostModeEnabled,
                                             activeComments = activeComments,
@@ -754,8 +778,8 @@ private fun PulseGramMainHost(
                                             onDeletePost = { postId -> viewModel.deletePost(postId) },
                                             onOpenComments = { viewModel.openComments(it.id) },
                                             onCloseComments = { viewModel.closeComments() },
-                                            onSubmitComment = { post, text, replyId, replyAuthor, onDone ->
-                                                viewModel.addComment(post, text, replyId, replyAuthor, onDone)
+                                            onSubmitComment = { post, text, replyId, replyAuthor, rootId, onDone ->
+                                                viewModel.addComment(post, text, replyId, replyAuthor, rootId, onDone)
                                             },
                                             onVoteComment = { post, comment, isLike ->
                                                 viewModel.voteComment(post, comment, isLike)
@@ -766,9 +790,14 @@ private fun PulseGramMainHost(
                                             onAddStatusClick = { showCreateStatusModal = true },
                                             onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId },
                                             onOpenUserProfile = { peer -> inspectedUserProfile = peer },
+                                            onOpenSavedPost = { post -> inspectedPost = post },
+                                            onUpdateSavedPostTags = { postId, tags ->
+                                                viewModel.updateSavedPostTags(postId, tags)
+                                            },
                                             hasMorePosts = hasMorePosts,
                                             isLoadingMorePosts = isLoadingMorePosts,
-                                            onLoadMorePosts = { viewModel.loadMorePosts() }
+                                            onLoadMorePosts = { viewModel.loadMorePosts() },
+                                            onRefresh = { viewModel.refreshData() }
                                         )
 
                                         PulseTab.STATUS -> StatusTabScreen(
@@ -824,6 +853,8 @@ private fun PulseGramMainHost(
                                             isDarkTheme = isDarkTheme,
                                             ghostModeEnabled = ghostModeEnabled,
                                             biometricLockEnabled = biometricLockEnabled,
+                                            interactionSoundsEnabled = interactionSoundsEnabled,
+                                            hapticFeedbackEnabled = hapticFeedbackEnabled,
                                             lastPushRelayStatus = lastPushRelayStatus,
                                             onRefreshAndVerifyFcmToken = { freshToken ->
                                                 viewModel.refreshAndVerifyFcmToken(freshToken)
@@ -834,6 +865,8 @@ private fun PulseGramMainHost(
                                             onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                             onToggleGhostMode = { viewModel.toggleGhostMode(it) },
                                             onToggleBiometricLock = { viewModel.toggleBiometricLock(it) },
+                                            onToggleInteractionSounds = { viewModel.toggleInteractionSounds(it) },
+                                            onToggleHapticFeedback = { viewModel.toggleHapticFeedback(it) },
                                             onRequestNotificationPermission = { requestNotificationPermissionIfNeeded() },
                                             onSaveCallRelayConfig = { viewModel.saveCallRelayConfig(it) },
                                             onUnblockUser = { viewModel.unblockUser(it) },
@@ -965,14 +998,16 @@ private fun PulseGramMainHost(
     if (showCreateStatusModal) {
         CreateStatusModal(
             onDismiss = { showCreateStatusModal = false },
-            onPublish = { textStatus, textContent, gradIdx, fontIdx, imgB64, caption ->
+            onPublish = { textStatus, textContent, gradIdx, fontIdx, imgB64, caption, pollQuestion, pollOptions ->
                 viewModel.createStatus(
                     textStatus = textStatus,
                     textContent = textContent,
                     gradientIndex = gradIdx,
                     fontStyleIndex = fontIdx,
                     imageBase64 = imgB64,
-                    caption = caption
+                    caption = caption,
+                    pollQuestion = pollQuestion,
+                    pollOptions = pollOptions
                 ) {
                     showCreateStatusModal = false
                 }
@@ -990,6 +1025,7 @@ private fun PulseGramMainHost(
             onDismiss = { viewerAuthorId = null },
             onMarkViewed = { status -> viewModel.markStatusViewed(status) },
             onToggleReaction = { status, emoji -> viewModel.toggleStatusReaction(status, emoji) },
+            onVotePoll = { status, optionIdx -> viewModel.voteOnStatusPoll(status, optionIdx) },
             onDeleteStatus = { statusId, onDeleted -> viewModel.deleteStatus(statusId, onDeleted) },
             onReplyToStatus = { status, reply ->
                 viewModel.replyToStatus(status, reply) { chatId ->
@@ -1135,268 +1171,31 @@ private fun PulseGramMainHost(
     }
 
     sharedCommentsPost?.let { post ->
-        val directoryById = remember(directory, myPublicProfile, currentUserId) {
+        val directoryById: Map<String, PublicProfile> = remember(directory, myPublicProfile, currentUserId) {
             buildMap {
                 directory.forEach { put(it.userId, it) }
-                if (myPublicProfile != null) put(currentUserId, myPublicProfile)
+                myPublicProfile?.let { put(currentUserId, it) }
             }
         }
-        ModalBottomSheet(
-            onDismissRequest = {
+        ThreadedCommentsSheet(
+            post = post,
+            comments = activeComments,
+            directoryById = directoryById,
+            currentUserId = currentUserId,
+            onDismiss = {
                 sharedCommentsPost = null
                 viewModel.closeComments()
             },
-            containerColor = MaterialTheme.colorScheme.surface
-        ) {
-            var commentInput by remember { mutableStateOf("") }
-            var replyingToComment by remember { mutableStateOf<PostComment?>(null) }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .imePadding()
-                    .padding(horizontal = 16.dp, vertical = 8.dp)
-            ) {
-                Text(
-                    text = "Comments",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Spacer(modifier = Modifier.height(10.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(300.dp),
-                    contentPadding = PaddingValues(vertical = 10.dp),
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
-                ) {
-                    if (activeComments.isEmpty()) {
-                        item(key = "shared_no_comments") {
-                            Text(
-                                text = "Be the first to leave a comment.",
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(vertical = 24.dp)
-                            )
-                        }
-                    } else {
-                        val orderedComments = buildList {
-                            val childrenByParent = activeComments
-                                .filter { it.replyToCommentId.isNotBlank() }
-                                .groupBy { it.replyToCommentId }
-                            val emitted = mutableSetOf<String>()
-                            fun appendWithReplies(comment: PostComment, depth: Int) {
-                                if (!emitted.add(comment.id)) return
-                                add(comment to depth)
-                                childrenByParent[comment.id].orEmpty().forEach { child ->
-                                    appendWithReplies(child, (depth + 1).coerceAtMost(2))
-                                }
-                            }
-                            activeComments.filter { it.replyToCommentId.isBlank() }.forEach { root ->
-                                appendWithReplies(root, 0)
-                            }
-                            activeComments.forEach { orphan ->
-                                appendWithReplies(orphan, if (orphan.replyToCommentId.isNotBlank()) 1 else 0)
-                            }
-                        }
-
-                        items(orderedComments, key = { it.first.id }) { (c, depth) ->
-                            val isCommentLiked = currentUserId in c.likedByUids
-                            val isCommentDisliked = currentUserId in c.dislikedByUids
-                            val commenterProfile = directoryById[c.authorId] ?: PublicProfile(
-                                userId = c.authorId,
-                                displayName = c.authorName,
-                                username = c.authorHandle,
-                                avatarBase64 = c.authorAvatarBase64
-                            )
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = (depth * 28).dp),
-                                verticalAlignment = Alignment.Top
-                            ) {
-                                PulseAvatar(
-                                    name = c.authorName,
-                                    colorSeed = c.authorId,
-                                    avatarBase64 = directoryById[c.authorId]?.avatarBase64 ?: c.authorAvatarBase64,
-                                    size = if (depth > 0) 30.dp else 36.dp,
-                                    modifier = Modifier.clickable {
-                                        sharedCommentsPost = null
-                                        viewModel.closeComments()
-                                        inspectedUserProfile = commenterProfile
-                                    }
-                                )
-                                Spacer(modifier = Modifier.width(10.dp))
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
-                                    ) {
-                                        Text(
-                                            text = "@${c.authorHandle}",
-                                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                            color = MaterialTheme.colorScheme.onSurface,
-                                            modifier = Modifier.clickable {
-                                                sharedCommentsPost = null
-                                                viewModel.closeComments()
-                                                inspectedUserProfile = commenterProfile
-                                            }
-                                        )
-                                        Text(
-                                            text = formatRelativeTimestamp(c.createdAt),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                                        )
-                                    }
-                                    if (c.replyToAuthorName.isNotBlank()) {
-                                        Text(
-                                            text = "Replying to @${c.replyToAuthorName}",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary
-                                        )
-                                    }
-                                    Text(
-                                        text = c.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
-                                    Row(
-                                        modifier = Modifier.padding(top = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(12.dp)
-                                    ) {
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clickable { viewModel.voteComment(post, c, true) }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isCommentLiked) Icons.Filled.ThumbUp else Icons.Outlined.ThumbUp,
-                                                contentDescription = "Like comment",
-                                                tint = if (isCommentLiked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            if (c.likesCount > 0) {
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("${c.likesCount}", style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clickable { viewModel.voteComment(post, c, false) }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = if (isCommentDisliked) Icons.Filled.ThumbDown else Icons.Outlined.ThumbDown,
-                                                contentDescription = "Dislike comment",
-                                                tint = if (isCommentDisliked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            if (c.dislikesCount > 0) {
-                                                Spacer(modifier = Modifier.width(4.dp))
-                                                Text("${c.dislikesCount}", style = MaterialTheme.typography.labelSmall)
-                                            }
-                                        }
-                                        Row(
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            modifier = Modifier
-                                                .defaultMinSize(minWidth = 48.dp, minHeight = 36.dp)
-                                                .clickable { replyingToComment = c }
-                                                .padding(horizontal = 4.dp, vertical = 6.dp)
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.AutoMirrored.Filled.Reply,
-                                                contentDescription = "Reply",
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                                modifier = Modifier.size(15.dp)
-                                            )
-                                            Spacer(modifier = Modifier.width(4.dp))
-                                            Text("Reply", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                replyingToComment?.let { replyTarget ->
-                    Surface(
-                        color = MaterialTheme.colorScheme.surfaceContainerHigh,
-                        shape = RoundedCornerShape(8.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 6.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween
-                        ) {
-                            Text(
-                                text = "Replying to @${replyTarget.authorHandle}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.primary
-                            )
-                            IconButton(
-                                onClick = { replyingToComment = null },
-                                modifier = Modifier.size(24.dp)
-                            ) {
-                                Icon(Icons.Filled.Close, contentDescription = "Cancel reply", modifier = Modifier.size(16.dp))
-                            }
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 16.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    OutlinedTextField(
-                        value = commentInput,
-                        onValueChange = { commentInput = it },
-                        placeholder = {
-                            Text(
-                                if (replyingToComment != null) "Reply to @${replyingToComment?.authorHandle}..."
-                                else "Add a comment..."
-                            )
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(22.dp),
-                        modifier = Modifier.weight(1f)
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    IconButton(
-                        onClick = {
-                            if (commentInput.isNotBlank()) {
-                                viewModel.addComment(
-                                    post = post,
-                                    text = commentInput,
-                                    replyToCommentId = replyingToComment?.id.orEmpty(),
-                                    replyToAuthorName = replyingToComment?.authorHandle.orEmpty()
-                                ) {
-                                    commentInput = ""
-                                    replyingToComment = null
-                                }
-                            }
-                        },
-                        enabled = commentInput.isNotBlank()
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.Send,
-                            contentDescription = "Post comment",
-                            tint = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
+            onSubmitComment = { targetPost, text, replyId, replyAuthor, rootId, onDone ->
+                viewModel.addComment(targetPost, text, replyId, replyAuthor, rootId, onDone)
+            },
+            onVoteComment = { targetPost, comment, isLike ->
+                viewModel.voteComment(targetPost, comment, isLike)
+            },
+            onOpenUserProfile = { profile ->
+                inspectedUserProfile = profile
             }
-        }
+        )
     }
 }
 

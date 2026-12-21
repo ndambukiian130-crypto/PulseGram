@@ -4,14 +4,29 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -38,13 +53,18 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AddReaction
 import androidx.compose.material.icons.filled.BarChart
+import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Poll
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -63,12 +83,14 @@ import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -76,12 +98,14 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import kotlin.math.abs
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
@@ -211,6 +235,8 @@ fun StatusTabScreen(
                             ringState = if (myStatuses.isNotEmpty()) StoryRingState.UNSEEN else StoryRingState.NONE
                         )
                         Spacer(modifier = Modifier.width(14.dp))
+                        val totalMyViews = myStatuses.sumOf { countUniqueStoryViewers(it) }
+                        val totalMyImpressions = myStatuses.sumOf { countStoryImpressions(it) }
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = "My Status",
@@ -220,26 +246,62 @@ fun StatusTabScreen(
                             Text(
                                 text = when {
                                     myStatuses.isEmpty() -> "Tap to add a text or photo status"
-                                    ghostModeEnabled -> "${myStatuses.size} active • Viewer list hidden (Ghost ON)"
-                                    else -> "${myStatuses.size} active • ${myStatuses.sumOf { it.viewerNames.size }} views"
+                                    ghostModeEnabled -> "${myStatuses.size} active • Impressions & viewers hidden (Ghost ON)"
+                                    else -> {
+                                        val impWord = if (totalMyImpressions == 1) "impression" else "impressions"
+                                        val viewWord = if (totalMyViews == 1) "viewer" else "viewers"
+                                        "${myStatuses.size} active • $totalMyImpressions $impWord • $totalMyViews $viewWord"
+                                    }
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         if (myStatuses.isNotEmpty()) {
-                            IconButton(
-                                onClick = {
-                                    selectedAnalyticsIdx = 0
-                                    showAnalyticsSheet = true
-                                },
-                                modifier = Modifier.testTag("open_story_analytics_button")
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                border = BorderStroke(
+                                    0.8.dp,
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                ),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .clip(CircleShape)
+                                    .clickable {
+                                        selectedAnalyticsIdx = 0
+                                        showAnalyticsSheet = true
+                                    }
+                                    .semantics {
+                                        contentDescription = if (ghostModeEnabled) {
+                                            "Open story viewer analytics (hidden in Ghost Mode)"
+                                        } else {
+                                            "View story viewers ($totalMyViews)"
+                                        }
+                                    }
+                                    .testTag("open_story_analytics_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Filled.BarChart,
-                                    contentDescription = "Story viewer analytics",
-                                    tint = MaterialTheme.colorScheme.primary
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = if (ghostModeEnabled) Icons.Filled.VisibilityOff
+                                        else Icons.Filled.Visibility,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    if (!ghostModeEnabled) {
+                                        Text(
+                                            text = totalMyViews.toString(),
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                }
                             }
                         }
                         IconButton(onClick = onCreateStatusClick) {
@@ -320,12 +382,14 @@ fun StatusTabScreen(
     if (showAnalyticsSheet && myStatuses.isNotEmpty()) {
         val safeIdx = selectedAnalyticsIdx.coerceIn(0, myStatuses.lastIndex)
         val activeStory = myStatuses[safeIdx]
-        val totalViewsAll = myStatuses.sumOf { it.viewerIds.size }
+        val totalViewsAll = myStatuses.sumOf { countUniqueStoryViewers(it) }
+        val totalImpressionsAll = myStatuses.sumOf { countStoryImpressions(it) }
         val totalReactionsAll = myStatuses.sumOf { it.reactions.size }
 
         ModalBottomSheet(
             onDismissRequest = { showAnalyticsSheet = false },
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.testTag("story_analytics_drawer")
         ) {
             Column(
                 modifier = Modifier
@@ -335,13 +399,13 @@ fun StatusTabScreen(
                     .padding(bottom = 24.dp)
             ) {
                 Text(
-                    text = "Story Viewer Analytics",
+                    text = "Story Impressions & Viewers",
                     style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onSurface
                 )
                 Text(
-                    text = if (ghostModeEnabled) "Views hidden while Ghost Mode is enabled"
-                    else "Live stats across your active 24h stories",
+                    text = if (ghostModeEnabled) "Views & impressions hidden while Ghost Mode is enabled"
+                    else "Live impressions and viewer drawer for your 24h stories",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
@@ -356,7 +420,12 @@ fun StatusTabScreen(
                         modifier = Modifier.weight(1f)
                     )
                     AnalyticsStatCard(
-                        label = "Total views",
+                        label = "Impressions",
+                        value = if (ghostModeEnabled) "Hidden" else totalImpressionsAll.toString(),
+                        modifier = Modifier.weight(1f)
+                    )
+                    AnalyticsStatCard(
+                        label = "Viewers",
                         value = if (ghostModeEnabled) "Hidden" else totalViewsAll.toString(),
                         modifier = Modifier.weight(1f)
                     )
@@ -432,8 +501,15 @@ private fun StatusAuthorRow(
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onBackground
             )
+            val hasPollStory = statuses.any { it.hasPoll }
             Text(
-                text = "${formatRelativeTimestamp(latest.createdAt)} • ${statuses.size} ${if (statuses.size == 1) "update" else "updates"}",
+                text = buildString {
+                    append(formatRelativeTimestamp(latest.createdAt))
+                    append(" • ")
+                    append(statuses.size)
+                    append(if (statuses.size == 1) " update" else " updates")
+                    if (hasPollStory) append(" • Poll")
+                },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
@@ -450,7 +526,9 @@ fun CreateStatusModal(
         gradientIndex: Int,
         fontStyleIndex: Int,
         imageBase64: String?,
-        caption: String
+        caption: String,
+        pollQuestion: String,
+        pollOptions: List<String>
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -461,6 +539,9 @@ fun CreateStatusModal(
     var fontIdx by remember { mutableIntStateOf(0) }
     var photoBase64 by remember { mutableStateOf<String?>(null) }
     var photoCaption by remember { mutableStateOf("") }
+    var showPollEditor by remember { mutableStateOf(false) }
+    var pollQuestion by remember { mutableStateOf("") }
+    val pollOptions = remember { mutableStateListOf("", "") }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -537,50 +618,156 @@ fun CreateStatusModal(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 28.dp, vertical = 100.dp),
+                        .padding(horizontal = 24.dp)
+                        .padding(top = 80.dp, bottom = 210.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    OutlinedTextField(
-                        value = textContent,
-                        onValueChange = { if (it.length <= 280) textContent = it },
-                        placeholder = {
-                            Text(
-                                "Type a status update...",
-                                color = Color.White.copy(alpha = 0.65f),
-                                fontSize = 24.sp,
-                                textAlign = TextAlign.Center,
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        },
-                        textStyle = MaterialTheme.typography.headlineSmall.copy(
-                            color = Color.White,
-                            fontFamily = chosenFamily,
-                            fontStyle = if (fontIdx == 2) FontStyle.Italic else FontStyle.Normal,
-                            textAlign = TextAlign.Center,
-                            fontSize = 26.sp,
-                            lineHeight = 34.sp
-                        ),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color.Transparent,
-                            unfocusedBorderColor = Color.Transparent,
-                            cursorColor = Color.White
-                        ),
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .testTag("status_text_input")
-                    )
+                            .verticalScroll(rememberScrollState())
+                    ) {
+                        OutlinedTextField(
+                            value = textContent,
+                            onValueChange = { if (it.length <= 280) textContent = it },
+                            placeholder = {
+                                Text(
+                                    if (showPollEditor) "Optional status note..." else "Type a status update...",
+                                    color = Color.White.copy(alpha = 0.65f),
+                                    fontSize = if (showPollEditor) 18.sp else 24.sp,
+                                    textAlign = TextAlign.Center,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            },
+                            textStyle = MaterialTheme.typography.headlineSmall.copy(
+                                color = Color.White,
+                                fontFamily = chosenFamily,
+                                fontStyle = if (fontIdx == 2) FontStyle.Italic else FontStyle.Normal,
+                                textAlign = TextAlign.Center,
+                                fontSize = if (showPollEditor) 20.sp else 26.sp,
+                                lineHeight = if (showPollEditor) 26.sp else 34.sp
+                            ),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = Color.Transparent,
+                                unfocusedBorderColor = Color.Transparent,
+                                cursorColor = Color.White
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("status_text_input")
+                        )
+                        if (showPollEditor) {
+                            PollStickerEditorCard(
+                                question = pollQuestion,
+                                onQuestionChange = { if (it.length <= 140) pollQuestion = it },
+                                options = pollOptions,
+                                onOptionChange = { idx, value ->
+                                    if (value.length <= 60 && idx in pollOptions.indices) {
+                                        pollOptions[idx] = value
+                                    }
+                                },
+                                onAddOption = {
+                                    if (pollOptions.size < 4) pollOptions.add("")
+                                },
+                                onRemoveOption = { idx ->
+                                    if (pollOptions.size > 2 && idx in pollOptions.indices) {
+                                        pollOptions.removeAt(idx)
+                                    }
+                                },
+                                onRemovePoll = {
+                                    showPollEditor = false
+                                    pollQuestion = ""
+                                    pollOptions.clear()
+                                    pollOptions.add("")
+                                    pollOptions.add("")
+                                }
+                            )
+                        }
+                    }
                 }
             } else if (photoBase64 == null) {
-                OutlinedButton(
-                    onClick = {
-                        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                    },
-                    border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f)),
-                    modifier = Modifier.align(Alignment.Center)
+                Column(
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                    modifier = Modifier
+                        .align(Alignment.Center)
+                        .fillMaxWidth()
+                        .padding(horizontal = 24.dp)
                 ) {
-                    Icon(Icons.Filled.Image, contentDescription = null, tint = Color.White)
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Pick Photo from Gallery", color = Color.White)
+                    OutlinedButton(
+                        onClick = {
+                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                        },
+                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.6f))
+                    ) {
+                        Icon(Icons.Filled.Image, contentDescription = null, tint = Color.White)
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text("Pick Photo from Gallery", color = Color.White)
+                    }
+                    if (showPollEditor) {
+                        PollStickerEditorCard(
+                            question = pollQuestion,
+                            onQuestionChange = { if (it.length <= 140) pollQuestion = it },
+                            options = pollOptions,
+                            onOptionChange = { idx, value ->
+                                if (value.length <= 60 && idx in pollOptions.indices) {
+                                    pollOptions[idx] = value
+                                }
+                            },
+                            onAddOption = {
+                                if (pollOptions.size < 4) pollOptions.add("")
+                            },
+                            onRemoveOption = { idx ->
+                                if (pollOptions.size > 2 && idx in pollOptions.indices) {
+                                    pollOptions.removeAt(idx)
+                                }
+                            },
+                            onRemovePoll = {
+                                showPollEditor = false
+                                pollQuestion = ""
+                                pollOptions.clear()
+                                pollOptions.add("")
+                                pollOptions.add("")
+                            }
+                        )
+                    }
+                }
+            } else if (showPollEditor) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 24.dp)
+                        .padding(top = 80.dp, bottom = 210.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    PollStickerEditorCard(
+                        question = pollQuestion,
+                        onQuestionChange = { if (it.length <= 140) pollQuestion = it },
+                        options = pollOptions,
+                        onOptionChange = { idx, value ->
+                            if (value.length <= 60 && idx in pollOptions.indices) {
+                                pollOptions[idx] = value
+                            }
+                        },
+                        onAddOption = {
+                            if (pollOptions.size < 4) pollOptions.add("")
+                        },
+                        onRemoveOption = { idx ->
+                            if (pollOptions.size > 2 && idx in pollOptions.indices) {
+                                pollOptions.removeAt(idx)
+                            }
+                        },
+                        onRemovePoll = {
+                            showPollEditor = false
+                            pollQuestion = ""
+                            pollOptions.clear()
+                            pollOptions.add("")
+                            pollOptions.add("")
+                        },
+                        modifier = Modifier.verticalScroll(rememberScrollState())
+                    )
                 }
             }
 
@@ -635,10 +822,68 @@ fun CreateStatusModal(
                     Spacer(modifier = Modifier.height(10.dp))
                 }
 
-                val canPublish = if (isTextMode) textContent.isNotBlank() else !photoBase64.isNullOrBlank()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(bottom = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Start
+                ) {
+                    Surface(
+                        shape = CircleShape,
+                        color = if (showPollEditor) MaterialTheme.colorScheme.primary
+                        else Color.White.copy(alpha = 0.18f),
+                        border = BorderStroke(
+                            1.dp,
+                            if (showPollEditor) Color.White else Color.White.copy(alpha = 0.4f)
+                        ),
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable { showPollEditor = !showPollEditor }
+                            .testTag("status_poll_toggle_chip")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Poll,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (showPollEditor) "Poll Sticker On" else "Add Poll Sticker",
+                                color = Color.White,
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    }
+                }
+
+                val cleanPollOptions = pollOptions.map { it.trim() }.filter { it.isNotBlank() }
+                val isPollValid = !showPollEditor || (pollQuestion.trim().isNotBlank() && cleanPollOptions.size >= 2)
+                val hasPrimaryContent = if (isTextMode) {
+                    textContent.isNotBlank() || (showPollEditor && isPollValid)
+                } else {
+                    !photoBase64.isNullOrBlank()
+                }
+                val canPublish = hasPrimaryContent && isPollValid
                 Button(
                     onClick = {
-                        onPublish(isTextMode, textContent, gradientIdx, fontIdx, photoBase64, photoCaption)
+                        onPublish(
+                            isTextMode,
+                            textContent,
+                            gradientIdx,
+                            fontIdx,
+                            photoBase64,
+                            photoCaption,
+                            if (showPollEditor && isPollValid) pollQuestion.trim() else "",
+                            if (showPollEditor && isPollValid) cleanPollOptions else emptyList()
+                        )
                     },
                     enabled = canPublish,
                     shape = RoundedCornerShape(14.dp),
@@ -667,6 +912,7 @@ fun FullScreenStatusViewer(
     onDismiss: () -> Unit,
     onMarkViewed: (StatusStory) -> Unit,
     onToggleReaction: (StatusStory, String) -> Unit,
+    onVotePoll: (StatusStory, Int) -> Unit = { _, _ -> },
     onDeleteStatus: (String, () -> Unit) -> Unit,
     onReplyToStatus: (StatusStory, String) -> Unit
 ) {
@@ -682,16 +928,72 @@ fun FullScreenStatusViewer(
         )
     }
     var storyIndex by remember { mutableIntStateOf(0) }
+    var navDirection by remember { mutableIntStateOf(1) }
+    var isAuthorTransition by remember { mutableStateOf(false) }
     var isPaused by remember { mutableStateOf(false) }
-    var progress by remember { mutableFloatStateOf(0f) }
+    var isReplyFocused by remember { mutableStateOf(false) }
+    val progressAnim = remember { Animatable(0f) }
+    val dragOffsetX = remember { Animatable(0f) }
+    val coroutineScope = rememberCoroutineScope()
     var replyText by remember { mutableStateOf("") }
     var showViewersSheet by remember { mutableStateOf(false) }
+    var showReactionsSheet by remember { mutableStateOf(false) }
+    var showReplySheet by remember { mutableStateOf(false) }
+    var verticalDragTotal by remember { mutableFloatStateOf(0f) }
     var burstEmoji by remember { mutableStateOf("") }
     var burstTrigger by remember { mutableLongStateOf(0L) }
     val burstProgress = remember { Animatable(0f) }
 
     val currentGroup = orderedGroups.getOrNull(authorGroupIndex)?.value.orEmpty()
     val currentStory = currentGroup.getOrNull(storyIndex)
+
+    fun goNext() {
+        navDirection = 1
+        if (storyIndex < currentGroup.lastIndex) {
+            isAuthorTransition = false
+            storyIndex++
+        } else if (authorGroupIndex < orderedGroups.lastIndex) {
+            isAuthorTransition = true
+            authorGroupIndex++
+            storyIndex = 0
+        } else {
+            onDismiss()
+        }
+    }
+
+    fun goPrev() {
+        navDirection = -1
+        if (storyIndex > 0) {
+            isAuthorTransition = false
+            storyIndex--
+        } else if (authorGroupIndex > 0) {
+            isAuthorTransition = true
+            val prevGroupSize = orderedGroups.getOrNull(authorGroupIndex - 1)?.value?.size ?: 1
+            authorGroupIndex--
+            storyIndex = (prevGroupSize - 1).coerceAtLeast(0)
+        }
+    }
+
+    fun goNextAuthor() {
+        if (authorGroupIndex < orderedGroups.lastIndex) {
+            navDirection = 1
+            isAuthorTransition = true
+            authorGroupIndex++
+            storyIndex = 0
+        } else {
+            onDismiss()
+        }
+    }
+
+    fun goPrevAuthor() {
+        if (authorGroupIndex > 0) {
+            navDirection = -1
+            isAuthorTransition = true
+            val prevGroupSize = orderedGroups.getOrNull(authorGroupIndex - 1)?.value?.size ?: 1
+            authorGroupIndex--
+            storyIndex = (prevGroupSize - 1).coerceAtLeast(0)
+        }
+    }
 
     LaunchedEffect(burstTrigger) {
         if (burstTrigger > 0L && burstEmoji.isNotEmpty()) {
@@ -713,24 +1015,33 @@ fun FullScreenStatusViewer(
         return
     }
 
+    // Reset smooth progress bar and record view whenever story changes
     LaunchedEffect(currentStory.id, ghostModeEnabled) {
-        progress = 0f
+        progressAnim.snapTo(0f)
+        dragOffsetX.snapTo(0f)
         if (!ghostModeEnabled && currentStory.authorId != currentUserId && currentUserId !in currentStory.viewerIds) {
             onMarkViewed(currentStory)
         }
-        while (progress < 1f) {
-            delay(50)
-            if (!isPaused && !showViewersSheet) {
-                progress += 0.01f
+    }
+
+    // Smooth 60fps progress animation that pauses cleanly on hold, sheets, or reply input
+    val effectivelyPaused = isPaused || showViewersSheet || showReactionsSheet || showReplySheet || isReplyFocused || replyText.isNotBlank()
+    LaunchedEffect(currentStory.id, effectivelyPaused) {
+        if (!effectivelyPaused) {
+            val remainingFraction = (1f - progressAnim.value).coerceIn(0f, 1f)
+            val durationMs = (remainingFraction * 5200f).toInt().coerceAtLeast(16)
+            if (remainingFraction > 0.001f) {
+                progressAnim.animateTo(
+                    targetValue = 1f,
+                    animationSpec = tween(
+                        durationMillis = durationMs,
+                        easing = androidx.compose.animation.core.LinearEasing
+                    )
+                )
             }
-        }
-        if (storyIndex < currentGroup.lastIndex) {
-            storyIndex++
-        } else if (authorGroupIndex < orderedGroups.lastIndex) {
-            authorGroupIndex++
-            storyIndex = 0
-        } else {
-            onDismiss()
+            if (progressAnim.value >= 0.999f) {
+                goNext()
+            }
         }
     }
 
@@ -741,14 +1052,75 @@ fun FullScreenStatusViewer(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    if (currentStory.textStatus) Brush.linearGradient(gradientForIndex(currentStory.gradientIndex))
-                    else Brush.verticalGradient(listOf(Color.Black, Color(0xFF101820)))
-                )
+                .background(Color.Black)
                 .statusBarsPadding()
                 .navigationBarsPadding()
                 .imePadding()
-                .pointerInput(currentStory.id) {
+                .pointerInput(currentStory.id, authorGroupIndex, storyIndex) {
+                    detectHorizontalDragGestures(
+                        onDragStart = { isPaused = true },
+                        onDragCancel = {
+                            isPaused = false
+                            coroutineScope.launch {
+                                dragOffsetX.animateTo(0f, spring(stiffness = Spring.StiffnessMediumLow))
+                            }
+                        },
+                        onDragEnd = {
+                            val finalDrag = dragOffsetX.value
+                            val threshold = size.width * 0.22f
+                            isPaused = false
+                            coroutineScope.launch {
+                                when {
+                                    finalDrag <= -threshold -> {
+                                        dragOffsetX.snapTo(0f)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        goNextAuthor()
+                                    }
+                                    finalDrag >= threshold -> {
+                                        dragOffsetX.snapTo(0f)
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        goPrevAuthor()
+                                    }
+                                    else -> {
+                                        dragOffsetX.animateTo(
+                                            0f,
+                                            spring(dampingRatio = 0.8f, stiffness = Spring.StiffnessMedium)
+                                        )
+                                    }
+                                }
+                            }
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            coroutineScope.launch {
+                                val next = (dragOffsetX.value + dragAmount)
+                                    .coerceIn(-size.width * 0.5f, size.width * 0.5f)
+                                dragOffsetX.snapTo(next)
+                            }
+                        }
+                    )
+                }
+                .pointerInput(currentStory.id, currentStory.authorId == currentUserId) {
+                    detectVerticalDragGestures(
+                        onDragStart = { verticalDragTotal = 0f },
+                        onDragCancel = { verticalDragTotal = 0f },
+                        onDragEnd = {
+                            if (verticalDragTotal < -90f) {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (currentStory.authorId == currentUserId) {
+                                    showViewersSheet = true
+                                } else {
+                                    showReplySheet = true
+                                }
+                            }
+                            verticalDragTotal = 0f
+                        },
+                        onVerticalDrag = { _, dragAmount ->
+                            verticalDragTotal += dragAmount
+                        }
+                    )
+                }
+                .pointerInput(currentStory.id, authorGroupIndex, storyIndex) {
                     detectTapGestures(
                         onPress = {
                             isPaused = true
@@ -757,55 +1129,146 @@ fun FullScreenStatusViewer(
                         },
                         onTap = { offset ->
                             if (offset.x < size.width * 0.35f) {
-                                if (storyIndex > 0) {
-                                    storyIndex--
-                                } else if (authorGroupIndex > 0) {
-                                    authorGroupIndex--
-                                    storyIndex = 0
-                                }
+                                goPrev()
                             } else {
-                                if (storyIndex < currentGroup.lastIndex) {
-                                    storyIndex++
-                                } else if (authorGroupIndex < orderedGroups.lastIndex) {
-                                    authorGroupIndex++
-                                    storyIndex = 0
-                                } else {
-                                    onDismiss()
-                                }
+                                goNext()
                             }
                         }
                     )
                 }
         ) {
-            if (!currentStory.textStatus) {
-                PulseMediaImage(
-                    imageBase64 = currentStory.imageBase64,
-                    contentDescription = currentStory.caption.ifBlank { "Status photo" },
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize()
-                )
-            } else {
-                val family = when (currentStory.fontStyleIndex.toInt()) {
-                    1 -> SpaceGroteskFamily
-                    2 -> FontFamily.Serif
-                    else -> PlusJakartaSansFamily
-                }
+            // Animated slide & scale story surface
+            AnimatedContent(
+                targetState = currentStory,
+                contentKey = { it.id },
+                transitionSpec = {
+                    val dir = if (navDirection >= 0) 1 else -1
+                    val enterSlide = if (isAuthorTransition) {
+                        slideInHorizontally(
+                            animationSpec = tween(320, easing = FastOutSlowInEasing),
+                            initialOffsetX = { fullWidth -> dir * fullWidth }
+                        ) + fadeIn(tween(240)) + scaleIn(
+                            initialScale = 0.94f,
+                            animationSpec = tween(320, easing = FastOutSlowInEasing)
+                        )
+                    } else {
+                        slideInHorizontally(
+                            animationSpec = tween(260, easing = FastOutSlowInEasing),
+                            initialOffsetX = { fullWidth -> dir * (fullWidth / 3) }
+                        ) + fadeIn(tween(200)) + scaleIn(
+                            initialScale = 0.97f,
+                            animationSpec = tween(260, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    val exitSlide = if (isAuthorTransition) {
+                        slideOutHorizontally(
+                            animationSpec = tween(320, easing = FastOutSlowInEasing),
+                            targetOffsetX = { fullWidth -> -dir * fullWidth }
+                        ) + fadeOut(tween(220)) + scaleOut(
+                            targetScale = 0.92f,
+                            animationSpec = tween(320, easing = FastOutSlowInEasing)
+                        )
+                    } else {
+                        slideOutHorizontally(
+                            animationSpec = tween(240, easing = FastOutSlowInEasing),
+                            targetOffsetX = { fullWidth -> -dir * (fullWidth / 3) }
+                        ) + fadeOut(tween(180)) + scaleOut(
+                            targetScale = 0.97f,
+                            animationSpec = tween(240, easing = FastOutSlowInEasing)
+                        )
+                    }
+                    enterSlide togetherWith exitSlide
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        val tx = dragOffsetX.value
+                        translationX = tx
+                        val progressFrac = (abs(tx) / 900f).coerceIn(0f, 1f)
+                        scaleX = 1f - progressFrac * 0.05f
+                        scaleY = 1f - progressFrac * 0.05f
+                        alpha = 1f - progressFrac * 0.22f
+                    },
+                label = "story_slide_transition"
+            ) { story ->
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(horizontal = 28.dp),
-                    contentAlignment = Alignment.Center
+                        .background(
+                            if (story.textStatus) Brush.linearGradient(gradientForIndex(story.gradientIndex))
+                            else Brush.verticalGradient(listOf(Color.Black, Color(0xFF101820)))
+                        )
                 ) {
-                    Text(
-                        text = currentStory.textContent,
-                        color = Color.White,
-                        fontFamily = family,
-                        fontStyle = if (currentStory.fontStyleIndex == 2L) FontStyle.Italic else FontStyle.Normal,
-                        fontSize = 26.sp,
-                        lineHeight = 35.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        textAlign = TextAlign.Center
-                    )
+                    if (!story.textStatus) {
+                        PulseMediaImage(
+                            imageBase64 = story.imageBase64,
+                            contentDescription = story.caption.ifBlank { "Status photo" },
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                        if (story.hasPoll) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 24.dp)
+                                    .padding(top = 84.dp, bottom = 180.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                StoryPollStickerCard(
+                                    story = story,
+                                    currentUserId = currentUserId,
+                                    isAuthor = story.authorId == currentUserId,
+                                    onVote = { optionIdx ->
+                                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                        onVotePoll(story, optionIdx)
+                                    }
+                                )
+                            }
+                        }
+                    } else {
+                        val family = when (story.fontStyleIndex.toInt()) {
+                            1 -> SpaceGroteskFamily
+                            2 -> FontFamily.Serif
+                            else -> PlusJakartaSansFamily
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 24.dp)
+                                .padding(top = 84.dp, bottom = 180.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(20.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                if (story.textContent.isNotBlank()) {
+                                    Text(
+                                        text = story.textContent,
+                                        color = Color.White,
+                                        fontFamily = family,
+                                        fontStyle = if (story.fontStyleIndex == 2L) FontStyle.Italic else FontStyle.Normal,
+                                        fontSize = if (story.hasPoll) 22.sp else 26.sp,
+                                        lineHeight = if (story.hasPoll) 30.sp else 35.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        textAlign = TextAlign.Center
+                                    )
+                                }
+                                if (story.hasPoll) {
+                                    StoryPollStickerCard(
+                                        story = story,
+                                        currentUserId = currentUserId,
+                                        isAuthor = story.authorId == currentUserId,
+                                        onVote = { optionIdx ->
+                                            haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                            onVotePoll(story, optionIdx)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -814,29 +1277,60 @@ fun FullScreenStatusViewer(
                     .fillMaxWidth()
                     .align(Alignment.TopCenter)
                     .background(
-                        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.55f), Color.Transparent))
+                        Brush.verticalGradient(listOf(Color.Black.copy(alpha = 0.6f), Color.Transparent))
                     )
                     .padding(horizontal = 12.dp, vertical = 10.dp)
             ) {
+                // Smooth 60fps segmented progress bar with active-segment expansion
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
                     currentGroup.forEachIndexed { idx, _ ->
-                        val segProgress = when {
-                            idx < storyIndex -> 1f
-                            idx == storyIndex -> progress
-                            else -> 0f
-                        }
-                        LinearProgressIndicator(
-                            progress = { segProgress },
-                            color = Color.White,
-                            trackColor = Color.White.copy(alpha = 0.35f),
+                        val isActive = idx == storyIndex
+                        val targetBarHeight = if (isActive) 3.5.dp else 2.5.dp
+                        val barHeight by animateDpAsState(
+                            targetValue = targetBarHeight,
+                            animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                            label = "story_bar_height"
+                        )
+                        val animatedSegmentFraction by animateFloatAsState(
+                            targetValue = when {
+                                idx < storyIndex -> 1f
+                                idx > storyIndex -> 0f
+                                else -> 0f
+                            },
+                            animationSpec = tween(durationMillis = 180, easing = FastOutSlowInEasing),
+                            label = "story_completed_seg"
+                        )
+                        val fillFraction = if (isActive) progressAnim.value else animatedSegmentFraction
+                        Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(3.dp)
+                                .height(barHeight)
                                 .clip(CircleShape)
-                        )
+                                .background(Color.White.copy(alpha = if (isActive) 0.36f else 0.28f))
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(fillFraction.coerceIn(0f, 1f))
+                                    .height(barHeight)
+                                    .clip(CircleShape)
+                                    .background(
+                                        if (isActive) {
+                                            Brush.horizontalGradient(
+                                                listOf(
+                                                    Color.White.copy(alpha = 0.9f),
+                                                    Color.White
+                                                )
+                                            )
+                                        } else {
+                                            Brush.horizontalGradient(listOf(Color.White, Color.White))
+                                        }
+                                    )
+                            )
+                        }
                     }
                 }
                 Spacer(modifier = Modifier.height(10.dp))
@@ -844,24 +1338,39 @@ fun FullScreenStatusViewer(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    PulseAvatar(
-                        name = currentStory.authorName,
-                        colorSeed = currentStory.authorId,
-                        avatarBase64 = currentStory.authorAvatarBase64,
-                        size = 38.dp
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = currentStory.authorName,
-                            color = Color.White,
-                            style = MaterialTheme.typography.titleSmall
-                        )
-                        Text(
-                            text = formatRelativeTimestamp(currentStory.createdAt),
-                            color = Color.White.copy(alpha = 0.78f),
-                            style = MaterialTheme.typography.labelSmall
-                        )
+                    AnimatedContent(
+                        targetState = currentStory,
+                        contentKey = { "${it.authorId}_${it.id}" },
+                        transitionSpec = {
+                            (fadeIn(tween(220)) + slideInHorizontally(tween(220)) { if (navDirection >= 0) 24 else -24 }) togetherWith
+                                (fadeOut(tween(150)) + slideOutHorizontally(tween(150)) { if (navDirection >= 0) -24 else 24 })
+                        },
+                        modifier = Modifier.weight(1f),
+                        label = "story_header_transition"
+                    ) { story ->
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            PulseAvatar(
+                                name = story.authorName,
+                                colorSeed = story.authorId,
+                                avatarBase64 = story.authorAvatarBase64,
+                                size = 38.dp
+                            )
+                            Spacer(modifier = Modifier.width(10.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = story.authorName,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = formatRelativeTimestamp(story.createdAt),
+                                    color = Color.White.copy(alpha = 0.78f),
+                                    style = MaterialTheme.typography.labelSmall
+                                )
+                            }
+                        }
                     }
                     if (currentStory.authorId == currentUserId) {
                         IconButton(
@@ -907,16 +1416,24 @@ fun FullScreenStatusViewer(
                     )
                     .padding(16.dp)
             ) {
-                if (currentStory.caption.isNotBlank()) {
-                    Text(
-                        text = currentStory.caption,
-                        color = Color.White,
-                        style = MaterialTheme.typography.bodyLarge,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(bottom = 12.dp)
-                    )
+                AnimatedContent(
+                    targetState = currentStory.caption,
+                    transitionSpec = { fadeIn(tween(200)) togetherWith fadeOut(tween(140)) },
+                    label = "story_caption_transition"
+                ) { cap ->
+                    if (cap.isNotBlank()) {
+                        Text(
+                            text = cap,
+                            color = Color.White,
+                            style = MaterialTheme.typography.bodyLarge,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 12.dp)
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(0.dp))
+                    }
                 }
 
                 val reactionCounts = remember(currentStory.reactions) {
@@ -954,40 +1471,61 @@ fun FullScreenStatusViewer(
                     }
 
                     val reactionCount = currentStory.reactions.size
+                    val viewCount = countUniqueStoryViewers(currentStory)
+                    val impressionCount = countStoryImpressions(currentStory)
+                    val viewWord = if (viewCount == 1) "viewer" else "viewers"
+                    val impWord = if (impressionCount == 1) "impression" else "impressions"
                     val viewsPillLabel = when {
                         ghostModeEnabled && reactionCount > 0 ->
                             "Views hidden • $reactionCount ${if (reactionCount == 1) "reaction" else "reactions"}"
                         ghostModeEnabled -> "Views hidden (Ghost Mode)"
-                        reactionCount > 0 ->
-                            "${currentStory.viewerNames.size} views • $reactionCount ${if (reactionCount == 1) "reaction" else "reactions"}"
-                        else -> "${currentStory.viewerNames.size} views"
+                        else -> "$impressionCount $impWord • $viewCount $viewWord"
                     }
 
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.White.copy(alpha = 0.16f),
-                        modifier = Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .clickable { showViewersSheet = true }
-                            .testTag("status_viewers_button")
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        modifier = Modifier.fillMaxWidth()
                     ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.16f),
+                            border = BorderStroke(0.8.dp, Color.White.copy(alpha = 0.28f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .clickable { showViewersSheet = true }
+                                .testTag("status_viewers_button")
                         ) {
-                            Icon(
-                                imageVector = if (ghostModeEnabled) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
-                                contentDescription = null,
-                                tint = Color.White,
-                                modifier = Modifier.size(18.dp)
-                            )
-                            Text(
-                                text = viewsPillLabel,
-                                color = Color.White,
-                                style = MaterialTheme.typography.labelLarge
-                            )
+                            Row(
+                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = if (ghostModeEnabled) Icons.Filled.VisibilityOff else Icons.Filled.Visibility,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = viewsPillLabel,
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowUp,
+                                    contentDescription = "Open viewer list drawer",
+                                    tint = Color.White.copy(alpha = 0.85f),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
                         }
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = "Swipe up or tap for viewer list",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color.White.copy(alpha = 0.68f)
+                        )
                     }
                 } else {
                     val myReaction = currentStory.reactions[currentUserId]
@@ -995,10 +1533,10 @@ fun FullScreenStatusViewer(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(bottom = 10.dp),
-                        horizontalArrangement = Arrangement.SpaceEvenly,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        STATUS_QUICK_REACTIONS.forEachIndexed { idx, emoji ->
+                        STATUS_QUICK_REACTIONS.take(5).forEachIndexed { idx, emoji ->
                             val isSelected = myReaction == emoji
                             Surface(
                                 shape = CircleShape,
@@ -1031,44 +1569,99 @@ fun FullScreenStatusViewer(
                                 Box(contentAlignment = Alignment.Center) {
                                     Text(
                                         text = emoji,
-                                        fontSize = if (isSelected) 24.sp else 21.sp
+                                        fontSize = if (isSelected) 24.sp else 20.sp
                                     )
                                 }
+                            }
+                        }
+
+                        // Opens full sliding quick emoji reactions sheet
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.35f)),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showReactionsSheet = true
+                                }
+                                .testTag("status_react_more")
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    imageVector = Icons.Filled.AddReaction,
+                                    contentDescription = "More story reactions",
+                                    tint = Color.White,
+                                    modifier = Modifier.size(21.dp)
+                                )
                             }
                         }
                     }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        OutlinedTextField(
-                            value = replyText,
-                            onValueChange = { replyText = it },
-                            placeholder = { Text("Reply to ${currentStory.authorName.substringBefore(" ")}...", color = Color.White.copy(alpha = 0.7f)) },
-                            singleLine = true,
+                        Surface(
                             shape = CircleShape,
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Color.White,
-                                unfocusedTextColor = Color.White,
-                                focusedBorderColor = Color.White.copy(alpha = 0.7f),
-                                unfocusedBorderColor = Color.White.copy(alpha = 0.4f),
-                                focusedContainerColor = Color.Black.copy(alpha = 0.3f),
-                                unfocusedContainerColor = Color.Black.copy(alpha = 0.3f)
-                            ),
-                            modifier = Modifier.weight(1f)
-                        )
-                        Spacer(modifier = Modifier.width(8.dp))
-                        IconButton(
-                            onClick = {
-                                if (replyText.isNotBlank()) {
-                                    onReplyToStatus(currentStory, replyText)
-                                    replyText = ""
+                            color = Color.Black.copy(alpha = 0.36f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(48.dp)
+                                .clip(CircleShape)
+                                .clickable {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showReplySheet = true
                                 }
-                            },
-                            enabled = replyText.isNotBlank()
+                                .testTag("status_reply_trigger")
                         ) {
-                            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "Send status reply", tint = Color.White)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .padding(horizontal = 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Text(
+                                    text = if (replyText.isNotBlank()) {
+                                        replyText
+                                    } else {
+                                        "Reply to ${currentStory.authorName.substringBefore(" ")}..."
+                                    },
+                                    color = if (replyText.isNotBlank()) Color.White else Color.White.copy(alpha = 0.78f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    imageVector = Icons.Filled.KeyboardArrowUp,
+                                    contentDescription = "Slide up to reply",
+                                    tint = Color.White.copy(alpha = 0.8f),
+                                    modifier = Modifier.size(20.dp)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.9f),
+                            modifier = Modifier.size(48.dp)
+                        ) {
+                            IconButton(
+                                onClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    showReplySheet = true
+                                },
+                                modifier = Modifier.testTag("status_reply_open_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Reply to story",
+                                    tint = MaterialTheme.colorScheme.onPrimary
+                                )
+                            }
                         }
                     }
                 }
@@ -1079,7 +1672,8 @@ fun FullScreenStatusViewer(
     if (showViewersSheet) {
         ModalBottomSheet(
             onDismissRequest = { showViewersSheet = false },
-            containerColor = MaterialTheme.colorScheme.surface
+            containerColor = MaterialTheme.colorScheme.surface,
+            modifier = Modifier.testTag("story_viewer_drawer")
         ) {
             Column(
                 modifier = Modifier
@@ -1088,11 +1682,27 @@ fun FullScreenStatusViewer(
                     .padding(horizontal = 20.dp)
                     .padding(bottom = 24.dp)
             ) {
-                Text(
-                    text = "Story Insights",
-                    style = MaterialTheme.typography.titleLarge,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Story Impressions & Viewers",
+                        style = MaterialTheme.typography.titleLarge,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    IconButton(
+                        onClick = { showViewersSheet = false },
+                        modifier = Modifier.testTag("story_viewer_drawer_close")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Close,
+                            contentDescription = "Close viewer drawer",
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(10.dp))
                 StoryAnalyticsContent(
                     story = currentStory,
@@ -1102,6 +1712,44 @@ fun FullScreenStatusViewer(
                 )
             }
         }
+    }
+
+    if (showReactionsSheet && currentStory.authorId != currentUserId) {
+        val myReaction = currentStory.reactions[currentUserId]
+        StoryQuickReactionsSheet(
+            story = currentStory,
+            myReaction = myReaction,
+            onDismiss = { showReactionsSheet = false },
+            onSelectEmoji = { emoji ->
+                showReactionsSheet = false
+                if (myReaction != emoji) {
+                    burstEmoji = emoji
+                    burstTrigger = System.currentTimeMillis()
+                }
+                onToggleReaction(currentStory, emoji)
+            },
+            onSwitchToReply = {
+                showReactionsSheet = false
+                showReplySheet = true
+            }
+        )
+    }
+
+    if (showReplySheet && currentStory.authorId != currentUserId) {
+        StoryDirectReplySheet(
+            story = currentStory,
+            initialDraft = replyText,
+            onDismiss = { showReplySheet = false },
+            onSendReply = { message ->
+                showReplySheet = false
+                replyText = ""
+                onReplyToStatus(currentStory, message)
+            },
+            onSwitchToReactions = {
+                showReplySheet = false
+                showReactionsSheet = true
+            }
+        )
     }
 }
 
@@ -1113,10 +1761,17 @@ private fun StoryAnalyticsContent(
     potentialAudienceCount: Int,
     ghostModeEnabled: Boolean
 ) {
-    val viewerNameById = remember(story.viewerIds, story.viewerNames) {
-        story.viewerIds.mapIndexedNotNull { idx, id ->
-            story.viewerNames.getOrNull(idx)?.let { id to it }
-        }.toMap()
+    val resolvedViewers = remember(
+        story.viewerIds,
+        story.viewerNames,
+        story.viewerTimestamps,
+        story.reactions,
+        directoryById
+    ) {
+        resolveStoryViewers(story, directoryById)
+    }
+    val viewerNameById = remember(resolvedViewers) {
+        resolvedViewers.associate { it.key to it.displayName }
     }
     val reactionEntries = remember(story.reactions) {
         story.reactions.entries.toList()
@@ -1126,7 +1781,8 @@ private fun StoryAnalyticsContent(
             .entries
             .sortedByDescending { it.value }
     }
-    val totalViews = story.viewerIds.size
+    val totalViews = resolvedViewers.size
+    val totalImpressions = countStoryImpressions(story)
     val totalReactions = reactionEntries.size
     val engagementPct = if (!ghostModeEnabled && totalViews > 0) {
         ((totalReactions * 100f) / totalViews).toInt().coerceAtMost(999)
@@ -1147,12 +1803,21 @@ private fun StoryAnalyticsContent(
         horizontalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         AnalyticsStatCard(
-            label = "Views",
-            value = if (ghostModeEnabled) "Hidden" else totalViews.toString(),
-            modifier = Modifier.weight(1f)
+            label = "Impressions",
+            value = if (ghostModeEnabled) "Hidden" else totalImpressions.toString(),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("story_impressions_card")
         )
         AnalyticsStatCard(
-            label = "Engagement",
+            label = "Viewers",
+            value = if (ghostModeEnabled) "Hidden" else totalViews.toString(),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("story_viewers_card")
+        )
+        AnalyticsStatCard(
+            label = "Engage",
             value = if (ghostModeEnabled || totalViews == 0) "—" else "$engagementPct%",
             modifier = Modifier.weight(1f)
         )
@@ -1251,6 +1916,77 @@ private fun StoryAnalyticsContent(
         }
     }
 
+    // Poll results breakdown (if story has a poll sticker)
+    if (story.hasPoll) {
+        val totalPollVotes = remember(story.pollVotes, story.pollOptions) {
+            story.pollVotes.values.count { it.toInt() in story.pollOptions.indices }
+        }
+        val countsByOption = remember(story.pollVotes, story.pollOptions) {
+            story.pollOptions.indices.map { idx ->
+                story.pollVotes.values.count { it.toInt() == idx }
+            }
+        }
+        val maxVotes = countsByOption.maxOrNull() ?: 0
+        Spacer(modifier = Modifier.height(16.dp))
+        Text(
+            text = "Poll results ($totalPollVotes ${if (totalPollVotes == 1) "vote" else "votes"})",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.testTag("story_analytics_poll_header")
+        )
+        Spacer(modifier = Modifier.height(4.dp))
+        Text(
+            text = story.pollQuestion,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = MaterialTheme.colorScheme.onSurface
+        )
+        Spacer(modifier = Modifier.height(8.dp))
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            story.pollOptions.forEachIndexed { idx, optionLabel ->
+                val count = countsByOption.getOrElse(idx) { 0 }
+                val share = if (totalPollVotes > 0) count.toFloat() / totalPollVotes.toFloat() else 0f
+                val pct = (share * 100f).toInt()
+                val isLeading = totalPollVotes > 0 && count == maxVotes
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = optionLabel,
+                            style = MaterialTheme.typography.bodySmall,
+                            fontWeight = if (isLeading) FontWeight.Bold else FontWeight.Normal,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = "$pct% ($count)",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = if (isLeading) FontWeight.Bold else FontWeight.Normal,
+                            color = if (isLeading) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    LinearProgressIndicator(
+                        progress = { share },
+                        color = if (isLeading) MaterialTheme.colorScheme.primary
+                        else MaterialTheme.colorScheme.primary.copy(alpha = 0.55f),
+                        trackColor = MaterialTheme.colorScheme.surfaceContainer,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(8.dp)
+                            .clip(CircleShape)
+                    )
+                }
+            }
+        }
+    }
+
     // Reaction breakdown bars
     if (groupedReactions.isNotEmpty()) {
         Spacer(modifier = Modifier.height(16.dp))
@@ -1336,44 +2072,122 @@ private fun StoryAnalyticsContent(
             modifier = Modifier.padding(vertical = 6.dp)
         )
     } else {
-        Text(
-            text = "Viewed by ${story.viewerNames.size}",
-            style = MaterialTheme.typography.titleSmall,
-            color = MaterialTheme.colorScheme.onSurface
-        )
+        var viewerSearch by remember(story.id) { mutableStateOf("") }
+        var reactedOnly by remember(story.id) { mutableStateOf(false) }
+        val filteredViewers = remember(resolvedViewers, viewerSearch, reactedOnly) {
+            val q = viewerSearch.trim().lowercase()
+            resolvedViewers.filter { entry ->
+                val matchesSearch = q.isEmpty() || entry.displayName.lowercase().contains(q)
+                val matchesReaction = !reactedOnly || !entry.reactionEmoji.isNullOrBlank()
+                matchesSearch && matchesReaction
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Viewed by ${resolvedViewers.size}",
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface,
+                modifier = Modifier.testTag("story_viewer_count_header")
+            )
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
+            ) {
+                Text(
+                    text = "$totalImpressions impressions",
+                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
         Spacer(modifier = Modifier.height(8.dp))
+        if (resolvedViewers.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = viewerSearch,
+                    onValueChange = { viewerSearch = it },
+                    placeholder = { Text("Search viewers...", maxLines = 1) },
+                    leadingIcon = {
+                        Icon(
+                            imageVector = Icons.Filled.Search,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    },
+                    trailingIcon = {
+                        if (viewerSearch.isNotEmpty()) {
+                            IconButton(onClick = { viewerSearch = "" }) {
+                                Icon(
+                                    imageVector = Icons.Filled.Close,
+                                    contentDescription = "Clear viewer search",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            }
+                        }
+                    },
+                    singleLine = true,
+                    shape = RoundedCornerShape(14.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .testTag("story_viewer_search_input")
+                )
+                FilterChip(
+                    selected = reactedOnly,
+                    onClick = { reactedOnly = !reactedOnly },
+                    label = { Text("Reacted") },
+                    modifier = Modifier.testTag("story_viewer_reacted_filter")
+                )
+            }
+        }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
-        if (story.viewerNames.isEmpty()) {
+        if (resolvedViewers.isEmpty()) {
             Text(
                 text = "No views yet — check back soon!",
                 style = MaterialTheme.typography.bodyMedium,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 modifier = Modifier.padding(vertical = 18.dp)
             )
+        } else if (filteredViewers.isEmpty()) {
+            Text(
+                text = "No viewers match your filter.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.padding(vertical = 18.dp)
+            )
         } else {
-            story.viewerNames.forEachIndexed { idx, viewer ->
-                val viewerId = story.viewerIds.getOrNull(idx)
-                val viewerEmoji = viewerId?.let { story.reactions[it] }
-                val viewedAtMs = viewerId?.let { story.viewerTimestamps[it] }
-                val viewedLabel = viewedAtMs?.let {
+            filteredViewers.forEach { viewerEntry ->
+                val viewedLabel = viewerEntry.viewedAtMs?.let {
                     formatRelativeTimestamp(com.google.firebase.Timestamp(java.util.Date(it)))
                 }
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(vertical = 9.dp),
+                        .padding(vertical = 9.dp)
+                        .testTag("story_viewer_row_${viewerEntry.key}"),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     PulseAvatar(
-                        name = viewer,
-                        colorSeed = viewerId ?: viewer,
-                        avatarBase64 = viewerId?.let { directoryById[it]?.avatarBase64 }.orEmpty(),
+                        name = viewerEntry.displayName,
+                        colorSeed = viewerEntry.key,
+                        avatarBase64 = viewerEntry.avatarBase64,
                         size = 38.dp
                     )
                     Spacer(modifier = Modifier.width(12.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = viewer,
+                            text = viewerEntry.displayName,
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurface,
                             maxLines = 1,
@@ -1387,13 +2201,73 @@ private fun StoryAnalyticsContent(
                             )
                         }
                     }
-                    if (!viewerEmoji.isNullOrBlank()) {
-                        Text(text = viewerEmoji, fontSize = 20.sp)
+                    if (!viewerEntry.reactionEmoji.isNullOrBlank()) {
+                        Text(text = viewerEntry.reactionEmoji, fontSize = 20.sp)
                     }
                 }
             }
         }
     }
+}
+
+private data class StoryViewerEntry(
+    val key: String,
+    val displayName: String,
+    val avatarBase64: String,
+    val viewedAtMs: Long?,
+    val reactionEmoji: String?
+)
+
+private fun countUniqueStoryViewers(story: StatusStory): Int {
+    val distinctIds = story.viewerIds.asSequence().filter { it.isNotBlank() }.toSet().size
+    return maxOf(distinctIds, story.viewerNames.size)
+}
+
+private fun countStoryImpressions(story: StatusStory): Int {
+    val uniqueViewers = countUniqueStoryViewers(story)
+    val pollVotes = story.pollVotes.values.count { it.toInt() in story.pollOptions.indices }
+    return uniqueViewers + story.reactions.size + pollVotes
+}
+
+private fun resolveStoryViewers(
+    story: StatusStory,
+    directoryById: Map<String, PublicProfile>
+): List<StoryViewerEntry> {
+    val entries = LinkedHashMap<String, StoryViewerEntry>()
+    story.viewerIds.forEachIndexed { idx, rawId ->
+        val id = rawId.trim()
+        if (id.isEmpty() || entries.containsKey(id)) return@forEachIndexed
+        val profile = directoryById[id]
+        val fallbackName = story.viewerNames.getOrNull(idx)?.takeIf { it.isNotBlank() }
+        val displayName = profile?.displayName?.takeIf { it.isNotBlank() }
+            ?: fallbackName
+            ?: "Pulse User"
+        entries[id] = StoryViewerEntry(
+            key = id,
+            displayName = displayName,
+            avatarBase64 = profile?.avatarBase64.orEmpty(),
+            viewedAtMs = story.viewerTimestamps[id],
+            reactionEmoji = story.reactions[id]
+        )
+    }
+    if (story.viewerNames.size > story.viewerIds.size) {
+        for (idx in story.viewerIds.size until story.viewerNames.size) {
+            val name = story.viewerNames[idx].trim()
+            if (name.isEmpty()) continue
+            val fallbackKey = "legacy_${idx}_$name"
+            entries[fallbackKey] = StoryViewerEntry(
+                key = fallbackKey,
+                displayName = name,
+                avatarBase64 = "",
+                viewedAtMs = null,
+                reactionEmoji = null
+            )
+        }
+    }
+    return entries.values.sortedWith(
+        compareByDescending<StoryViewerEntry> { it.viewedAtMs ?: 0L }
+            .thenBy { it.displayName.lowercase() }
+    )
 }
 
 @Composable
@@ -1431,3 +2305,330 @@ private fun AnalyticsStatCard(
         }
     }
 }
+
+@Composable
+private fun PollStickerEditorCard(
+    question: String,
+    onQuestionChange: (String) -> Unit,
+    options: List<String>,
+    onOptionChange: (Int, String) -> Unit,
+    onAddOption: () -> Unit,
+    onRemoveOption: (Int) -> Unit,
+    onRemovePoll: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color.White.copy(alpha = 0.96f),
+        shadowElevation = 8.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("poll_sticker_editor_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Poll,
+                        contentDescription = null,
+                        tint = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = "POLL STICKER",
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+                IconButton(
+                    onClick = onRemovePoll,
+                    modifier = Modifier.testTag("remove_poll_sticker_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Close,
+                        contentDescription = "Remove poll sticker",
+                        tint = Color(0xFF475569)
+                    )
+                }
+            }
+
+            OutlinedTextField(
+                value = question,
+                onValueChange = onQuestionChange,
+                placeholder = { Text("Ask a question...", color = Color(0xFF64748B)) },
+                singleLine = false,
+                maxLines = 2,
+                textStyle = MaterialTheme.typography.titleMedium.copy(
+                    fontWeight = FontWeight.SemiBold,
+                    color = Color(0xFF0F172A)
+                ),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedBorderColor = MaterialTheme.colorScheme.primary,
+                    unfocusedBorderColor = Color(0xFFCBD5E1),
+                    focusedContainerColor = Color(0xFFF8FAFC),
+                    unfocusedContainerColor = Color(0xFFF8FAFC)
+                ),
+                shape = RoundedCornerShape(14.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("poll_question_input")
+            )
+
+            options.forEachIndexed { idx, value ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    OutlinedTextField(
+                        value = value,
+                        onValueChange = { onOptionChange(idx, it) },
+                        placeholder = {
+                            Text("Option ${idx + 1}", color = Color(0xFF64748B))
+                        },
+                        singleLine = true,
+                        textStyle = MaterialTheme.typography.bodyMedium.copy(color = Color(0xFF0F172A)),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedBorderColor = MaterialTheme.colorScheme.primary,
+                            unfocusedBorderColor = Color(0xFFCBD5E1),
+                            focusedContainerColor = Color.White,
+                            unfocusedContainerColor = Color.White
+                        ),
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("poll_option_input_$idx")
+                    )
+                    if (options.size > 2) {
+                        IconButton(
+                            onClick = { onRemoveOption(idx) },
+                            modifier = Modifier.testTag("poll_remove_option_$idx")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Close,
+                                contentDescription = "Remove option ${idx + 1}",
+                                tint = Color(0xFF64748B)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (options.size < 4) {
+                OutlinedButton(
+                    onClick = onAddOption,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("poll_add_option_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Add,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text("Add option")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StoryPollStickerCard(
+    story: StatusStory,
+    currentUserId: String,
+    isAuthor: Boolean,
+    onVote: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val myVoteIndex = story.pollVotes[currentUserId]?.toInt()?.takeIf { it in story.pollOptions.indices }
+    val validVoteCounts = remember(story.pollVotes, story.pollOptions) {
+        story.pollOptions.indices.map { idx ->
+            story.pollVotes.values.count { it.toInt() == idx }
+        }
+    }
+    val totalVotes = remember(validVoteCounts) { validVoteCounts.sum() }
+    val maxVotes = remember(validVoteCounts) { validVoteCounts.maxOrNull() ?: 0 }
+    val showResults = myVoteIndex != null || isAuthor
+
+    Surface(
+        shape = RoundedCornerShape(22.dp),
+        color = Color.White.copy(alpha = 0.95f),
+        shadowElevation = 10.dp,
+        modifier = modifier
+            .fillMaxWidth()
+            .pointerInput(story.id) {
+                detectTapGestures { /* Consume taps inside the poll sticker so story does not advance */ }
+            }
+            .testTag("story_poll_sticker_${story.id}")
+    ) {
+        Column(
+            modifier = Modifier.padding(18.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Surface(
+                    shape = CircleShape,
+                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Poll,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = "POLL",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                    }
+                }
+                Text(
+                    text = when {
+                        totalVotes == 0 && !showResults -> "Tap to vote"
+                        totalVotes == 1 -> "1 vote"
+                        else -> "$totalVotes votes"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF475569),
+                    fontWeight = FontWeight.Medium,
+                    modifier = Modifier.testTag("poll_total_votes_label")
+                )
+            }
+
+            Text(
+                text = story.pollQuestion,
+                style = MaterialTheme.typography.titleMedium,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFF0F172A),
+                lineHeight = 22.sp
+            )
+
+            story.pollOptions.forEachIndexed { idx, optionLabel ->
+                val count = validVoteCounts.getOrElse(idx) { 0 }
+                val targetFraction = if (showResults && totalVotes > 0) {
+                    (count.toFloat() / totalVotes.toFloat()).coerceIn(0f, 1f)
+                } else 0f
+                val animatedFraction by animateFloatAsState(
+                    targetValue = targetFraction,
+                    animationSpec = tween(durationMillis = 480, easing = FastOutSlowInEasing),
+                    label = "poll_bar_$idx"
+                )
+                val pct = if (totalVotes > 0) ((count * 100f) / totalVotes).toInt() else 0
+                val isSelected = myVoteIndex == idx
+                val isWinner = showResults && totalVotes > 0 && count == maxVotes
+                val barColor = when {
+                    isSelected -> MaterialTheme.colorScheme.primary.copy(alpha = 0.24f)
+                    isWinner -> MaterialTheme.colorScheme.primary.copy(alpha = 0.16f)
+                    else -> Color(0xFFE2E8F0)
+                }
+                val borderColor = when {
+                    isSelected -> MaterialTheme.colorScheme.primary
+                    isWinner -> MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)
+                    else -> Color(0xFFCBD5E1)
+                }
+
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = Color(0xFFF8FAFC),
+                    border = BorderStroke(if (isSelected) 1.8.dp else 1.dp, borderColor),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .minimumInteractiveComponentSize()
+                        .clip(RoundedCornerShape(14.dp))
+                        .semantics {
+                            contentDescription = if (showResults) {
+                                "$optionLabel, $pct percent, $count votes${if (isSelected) ", selected" else ""}"
+                            } else {
+                                "Vote for $optionLabel"
+                            }
+                        }
+                        .clickable { onVote(idx) }
+                        .testTag("poll_option_button_$idx")
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                    ) {
+                        if (showResults && animatedFraction > 0f) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth(animatedFraction)
+                                    .fillMaxSize()
+                                    .background(barColor)
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                if (isSelected) {
+                                    Icon(
+                                        imageVector = Icons.Filled.CheckCircle,
+                                        contentDescription = "Your vote",
+                                        tint = MaterialTheme.colorScheme.primary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                                Text(
+                                    text = optionLabel,
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    fontWeight = if (isSelected || isWinner) FontWeight.Bold else FontWeight.Medium,
+                                    color = Color(0xFF0F172A),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (showResults) {
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = "$pct%",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = if (isSelected || isWinner) MaterialTheme.colorScheme.primary
+                                    else Color(0xFF334155),
+                                    modifier = Modifier.testTag("poll_option_pct_$idx")
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
