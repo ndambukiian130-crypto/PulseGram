@@ -1,7 +1,10 @@
 package com.example.ui
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.util.Log
+import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.data.BlockedUser
@@ -170,20 +173,24 @@ class PulseGramViewModel(
 
     private val _dismissedCallIds = MutableStateFlow<Set<String>>(emptySet())
     private val _optimisticOutgoingCall = MutableStateFlow<CallSession?>(null)
+    private val _optimisticIncomingCall = MutableStateFlow<CallSession?>(null)
     private val _recentlyEndedCall = MutableStateFlow<CallSession?>(null)
     private val _answeringCallIds = MutableStateFlow<Set<String>>(emptySet())
     private val _pendingAnswerCallId = MutableStateFlow<String?>(null)
     private val cancelledBeforeOfferIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val answeredCallIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val inFlightAnswerIds = Collections.synchronizedSet(mutableSetOf<String>())
-    private val appliedIceIds = mutableSetOf<String>()
+    private val appliedIceIds = Collections.synchronizedSet(mutableSetOf<String>())
     private var appliedAnswerForCallId: String? = null
     private var iceObserverJob: Job? = null
     private var activeIceCallId: String? = null
     private var ringTimeoutJob: Job? = null
     private var activeTimeoutCallId: String? = null
+    private var connectingTimeoutJob: Job? = null
+    private var activeConnectingCallId: String? = null
     private val pendingOutgoingCallIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val trackedCallIds = Collections.synchronizedSet(mutableSetOf<String>())
+    private val backgroundNotifiedCallIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val latestCallsById = ConcurrentHashMap<String, CallSession>()
     private val loggedCallIds = Collections.synchronizedSet(mutableSetOf<String>())
     private val inFlightClientMessageIds = Collections.synchronizedSet(mutableSetOf<String>())
@@ -436,6 +443,7 @@ class PulseGramViewModel(
         callSessionsFlow,
         _dismissedCallIds,
         _optimisticOutgoingCall,
+        _optimisticIncomingCall,
         _recentlyEndedCall,
         _answeringCallIds
     ) { values ->
@@ -443,10 +451,11 @@ class PulseGramViewModel(
         val calls = values[0] as List<CallSession>
         @Suppress("UNCHECKED_CAST")
         val dismissed = values[1] as Set<String>
-        val optimistic = values[2] as CallSession?
-        val recentlyEnded = values[3] as CallSession?
+        val optimisticOutgoing = values[2] as CallSession?
+        val optimisticIncoming = values[3] as CallSession?
+        val recentlyEnded = values[4] as CallSession?
         @Suppress("UNCHECKED_CAST")
-        val answering = values[4] as Set<String>
+        val answering = values[5] as Set<String>
 
         val nowMs = System.currentTimeMillis()
         val liveRemote = calls.firstOrNull { call ->
@@ -465,12 +474,22 @@ class PulseGramViewModel(
             liveRemote
         } else {
             val remoteById = calls.associateBy { it.id }
-            val validOptimistic = optimistic?.takeIf { opt ->
+            val validOutgoing = optimisticOutgoing?.takeIf { opt ->
                 opt.id !in dismissed &&
                     opt.id !in cancelledBeforeOfferIds &&
                     remoteById[opt.id]?.status !in setOf("missed", "declined", "ended", "failed")
             }
-            validOptimistic ?: recentlyEnded?.takeIf { it.id !in dismissed }
+            val validIncoming = optimisticIncoming?.takeIf { opt ->
+                opt.id !in dismissed &&
+                    remoteById[opt.id]?.status !in setOf("missed", "declined", "ended", "failed")
+            }?.let { opt ->
+                if (opt.id in answering && opt.status == "ringing") {
+                    opt.copy(status = "connecting")
+                } else {
+                    opt
+                }
+            }
+            validOutgoing ?: validIncoming ?: recentlyEnded?.takeIf { it.id !in dismissed }
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), null)
 
@@ -676,14 +695,18 @@ class PulseGramViewModel(
 
         // Sync WebRTC P2P ICE Connected state back into Firestore call document
         viewModelScope.launch {
-            webRtcCallManager.icePhase.collectLatest { phase ->
-                val call = activeCallSessionState.value ?: return@collectLatest
-                if (call.id in _dismissedCallIds.value) return@collectLatest
-                if (phase == WebRtcIcePhase.CONNECTED && call.status in setOf("ringing", "connecting")) {
+            combine(webRtcCallManager.icePhase, activeCallSessionState) { phase, call ->
+                phase to call
+            }.collectLatest { (phase, call) ->
+                if (call == null || call.id in _dismissedCallIds.value) return@collectLatest
+                if (phase == WebRtcIcePhase.CONNECTED) {
+                    cancelConnectingTimeout(call.id)
                     PulseNotificationHelper.stopDialingTone()
                     PulseNotificationHelper.stopRinging()
                     cancelRingTimeout(call.id)
-                    repository.updateCallStatus(call.id, "connected")
+                    if (call.status in setOf("ringing", "connecting")) {
+                        repository.updateCallStatus(call.id, "connected")
+                    }
                 }
             }
         }
@@ -696,6 +719,10 @@ class PulseGramViewModel(
                 val optCall = _optimisticOutgoingCall.value
                 if (optCall != null && calls.any { it.id == optCall.id }) {
                     _optimisticOutgoingCall.value = null
+                }
+                val optIncoming = _optimisticIncomingCall.value
+                if (optIncoming != null && calls.any { it.id == optIncoming.id }) {
+                    _optimisticIncomingCall.value = null
                 }
                 val pendingAnswerTarget = _pendingAnswerCallId.value
                 calls.forEach { call ->
@@ -714,6 +741,23 @@ class PulseGramViewModel(
                     ) {
                         trackedCallIds.add(call.id)
                     }
+                    if (!isAppInForeground &&
+                        call.calleeId == currentUserId &&
+                        call.status == "ringing" &&
+                        call.id !in answeredCallIds &&
+                        call.id !in _answeringCallIds.value &&
+                        call.id !in _dismissedCallIds.value &&
+                        ageMs < 60_000L &&
+                        PulseNotificationHelper.activeCallId != call.id &&
+                        backgroundNotifiedCallIds.add(call.id)
+                    ) {
+                        PulseNotificationHelper.showIncomingCallNotification(
+                            context = appCtx,
+                            callId = call.id,
+                            callerName = call.callerName.ifBlank { "PulseGram Caller" },
+                            isVideo = call.callType == "video"
+                        )
+                    }
                     if (call.status in setOf("missed", "declined", "ended", "failed") &&
                         trackedCallIds.remove(call.id)
                     ) {
@@ -725,6 +769,9 @@ class PulseGramViewModel(
                         }
                         if (_optimisticOutgoingCall.value?.id == call.id) {
                             _optimisticOutgoingCall.value = null
+                        }
+                        if (_optimisticIncomingCall.value?.id == call.id) {
+                            _optimisticIncomingCall.value = null
                         }
                         cancelRingTimeout(call.id)
                         PulseNotificationHelper.stopDialingTone()
@@ -804,6 +851,7 @@ class PulseGramViewModel(
                 if (call.status in setOf("missed", "declined", "ended", "failed")) {
                     foregroundRingingCallId = null
                     cancelRingTimeout(call.id)
+                    cancelConnectingTimeout(call.id)
                     PulseNotificationHelper.stopDialingTone()
                     PulseNotificationHelper.stopRinging()
                     return@collectLatest
@@ -818,7 +866,15 @@ class PulseGramViewModel(
                     call.offerSdp.isNotBlank()
                 ) {
                     _pendingAnswerCallId.value = null
-                    acceptIncomingCall(call)
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMicPerm) {
+                        acceptIncomingCall(call)
+                    } else {
+                        emitToast("Tap Answer to grant microphone permission")
+                    }
                     return@collectLatest
                 }
 
@@ -841,8 +897,15 @@ class PulseGramViewModel(
                 ) {
                     PulseNotificationHelper.stopDialingTone()
                     cancelRingTimeout(call.id)
-                    appliedAnswerForCallId = call.id
-                    webRtcCallManager.applyRemoteAnswer(call.answerSdp)
+                    val applied = webRtcCallManager.applyRemoteAnswer(call.answerSdp) { err ->
+                        viewModelScope.launch {
+                            emitToast("Call SDP error: $err")
+                            repository.updateCallStatus(call.id, "failed")
+                        }
+                    }
+                    if (applied) {
+                        appliedAnswerForCallId = call.id
+                    }
                 }
 
                 if (call.status != "ringing") {
@@ -852,7 +915,14 @@ class PulseGramViewModel(
                     pendingOutgoingCallIds.remove(call.id)
                     cancelRingTimeout(call.id)
                     PulseNotificationHelper.stopDialingTone()
+                    PulseNotificationHelper.stopRinging()
                     PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
+                }
+
+                if (call.status == "connecting" && webRtcCallManager.icePhase.value != WebRtcIcePhase.CONNECTED) {
+                    ensureConnectingWatchdog(call)
+                } else if (call.status == "connected") {
+                    cancelConnectingTimeout(call.id)
                 }
 
                 if (activeIceCallId != call.id &&
@@ -893,9 +963,63 @@ class PulseGramViewModel(
         _inAppBanner.value = null
     }
 
+    fun pauseInAppBannerAutoHide() {
+        bannerAutoHideJob?.cancel()
+    }
+
     fun dismissInAppBannerForChat(chatId: String) {
         if (_inAppBanner.value?.chatId == chatId) {
             dismissInAppBanner()
+        }
+    }
+
+    fun sendQuickReplyFromBanner(
+        chatId: String,
+        text: String,
+        onComplete: (Boolean) -> Unit = {}
+    ) {
+        val trimmed = text.trim()
+        if (trimmed.isEmpty()) {
+            onComplete(false)
+            return
+        }
+        val currentChats = (chatsState.value as? UiState.Success)?.data.orEmpty()
+        val targetChat = currentChats.firstOrNull { it.id == chatId }
+        if (targetChat == null) {
+            emitToast("Could not find conversation for reply")
+            onComplete(false)
+            return
+        }
+        val myProf = resolveMyPublicProfile()
+        feedbackEffects.playMessageSent()
+        viewModelScope.launch {
+            repository.sendMessage(
+                chat = targetChat,
+                myProfile = myProf,
+                text = trimmed
+            ).onSuccess {
+                if (!ghostModeEnabled.value) {
+                    runCatching {
+                        repository.markChatOpened(
+                            chat = targetChat,
+                            currentMessages = emptyList(),
+                            myGhostMode = false
+                        )
+                    }
+                }
+                dispatchPushNotification(
+                    chatId = targetChat.id,
+                    participantIds = targetChat.participantIds,
+                    senderName = myProf.displayName,
+                    preview = trimmed
+                )
+                dismissInAppBannerForChat(chatId)
+                emitToast("Reply sent")
+                onComplete(true)
+            }.onFailure { err ->
+                emitToast(err.localizedMessage ?: "Failed to send reply")
+                onComplete(false)
+            }
         }
     }
 
@@ -1575,6 +1699,9 @@ class PulseGramViewModel(
         val myProfSnapshot = resolveMyPublicProfile()
         pendingOutgoingCallIds.add(callId)
         trackedCallIds.add(callId)
+        iceObserverJob?.cancel()
+        iceObserverJob = null
+        activeIceCallId = null
         appliedIceIds.clear()
         appliedAnswerForCallId = null
         _optimisticOutgoingCall.value = CallSession(
@@ -1589,7 +1716,6 @@ class PulseGramViewModel(
             callType = callTypeWire,
             status = "ringing"
         )
-        startObservingIceCandidates(callId)
         PulseNotificationHelper.startDialingTone(appCtx)
 
         cancelRingTimeout()
@@ -1663,6 +1789,8 @@ class PulseGramViewModel(
                 }
             }
         )
+
+        startObservingIceCandidates(callId)
 
         webRtcCallManager.createOffer(
             onOfferReady = { offerSdp ->
@@ -1741,41 +1869,63 @@ class PulseGramViewModel(
     }
 
     fun acceptIncomingCall(call: CallSession) {
-        if (!inFlightAnswerIds.add(call.id)) return
-        answeredCallIds.add(call.id)
-        if (_pendingAnswerCallId.value == call.id) {
+        val resolvedCall = if (call.offerSdp.isNotBlank()) {
+            call
+        } else {
+            latestCallsById[call.id]?.takeIf { it.offerSdp.isNotBlank() } ?: call
+        }
+        if (resolvedCall.offerSdp.isBlank()) {
+            // Cold-launch intent race: Firestore snapshot with offerSdp hasn't arrived yet.
+            // Queue deferred answer so it connects immediately as soon as offerSdp arrives.
+            answeredCallIds.add(call.id)
+            _pendingAnswerCallId.value = call.id
+            _answeringCallIds.value = _answeringCallIds.value + call.id
+            PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
+            PulseNotificationHelper.stopRinging()
+            viewModelScope.launch {
+                delay(12_000L)
+                if (_pendingAnswerCallId.value == call.id && call.id !in inFlightAnswerIds) {
+                    _pendingAnswerCallId.value = null
+                    _answeringCallIds.value = _answeringCallIds.value - call.id
+                    emitToast("Call signaling offer timed out")
+                }
+            }
+            return
+        }
+        if (!inFlightAnswerIds.add(resolvedCall.id)) return
+        answeredCallIds.add(resolvedCall.id)
+        if (_pendingAnswerCallId.value == resolvedCall.id) {
             _pendingAnswerCallId.value = null
         }
         cancelRingTimeout()
-        trackedCallIds.add(call.id)
-        _answeringCallIds.value = _answeringCallIds.value + call.id
-        PulseNotificationHelper.dismissCallNotification(appCtx, call.id)
+        trackedCallIds.add(resolvedCall.id)
+        _answeringCallIds.value = _answeringCallIds.value + resolvedCall.id
+        PulseNotificationHelper.dismissCallNotification(appCtx, resolvedCall.id)
         PulseNotificationHelper.stopRinging()
-        if (call.offerSdp.isBlank()) {
-            inFlightAnswerIds.remove(call.id)
-            _answeringCallIds.value = _answeringCallIds.value - call.id
-            emitToast("Call signaling offer is missing")
-            return
+        if (_optimisticIncomingCall.value?.id == resolvedCall.id) {
+            _optimisticIncomingCall.value = null
         }
 
         // Immediately claim "connecting" in Firestore so the caller's 30s ring timeout
         // cancels right away rather than racing while SDP answer is generated.
         viewModelScope.launch {
-            val syncStatus = repository.updateCallStatus(call.id, "connecting").getOrNull()
+            val syncStatus = repository.updateCallStatus(resolvedCall.id, "connecting").getOrNull()
             if (syncStatus in setOf("missed", "declined", "ended", "failed")) {
-                inFlightAnswerIds.remove(call.id)
-                _answeringCallIds.value = _answeringCallIds.value - call.id
-                _dismissedCallIds.value = _dismissedCallIds.value + call.id
+                inFlightAnswerIds.remove(resolvedCall.id)
+                _answeringCallIds.value = _answeringCallIds.value - resolvedCall.id
+                _dismissedCallIds.value = _dismissedCallIds.value + resolvedCall.id
                 stopWebRtcObservers()
                 webRtcCallManager.closeSession()
                 emitToast("Call already ended")
             }
         }
 
-        val isVideo = call.callType == "video"
+        val isVideo = resolvedCall.callType == "video"
+        iceObserverJob?.cancel()
+        iceObserverJob = null
+        activeIceCallId = null
         appliedIceIds.clear()
-        appliedAnswerForCallId = call.id
-        startObservingIceCandidates(call.id)
+        appliedAnswerForCallId = resolvedCall.id
 
         webRtcCallManager.startSession(
             isVideo = isVideo,
@@ -1783,8 +1933,8 @@ class PulseGramViewModel(
             onLocalIceCandidate = { cand ->
                 viewModelScope.launch {
                     repository.sendIceCandidate(
-                        callId = call.id,
-                        participantIds = call.participantIds,
+                        callId = resolvedCall.id,
+                        participantIds = resolvedCall.participantIds,
                         sdpMid = cand.sdpMid ?: "0",
                         sdpMLineIndex = cand.sdpMLineIndex,
                         candidate = cand.sdp
@@ -1793,37 +1943,40 @@ class PulseGramViewModel(
             },
             onConnectionFailed = { reason ->
                 viewModelScope.launch {
-                    inFlightAnswerIds.remove(call.id)
-                    _answeringCallIds.value = _answeringCallIds.value - call.id
-                    if (call.id in _dismissedCallIds.value) return@launch
-                    cancelRingTimeout(call.id)
-                    val authStatus = repository.updateCallStatus(call.id, "failed")
+                    inFlightAnswerIds.remove(resolvedCall.id)
+                    _answeringCallIds.value = _answeringCallIds.value - resolvedCall.id
+                    if (resolvedCall.id in _dismissedCallIds.value) return@launch
+                    cancelRingTimeout(resolvedCall.id)
+                    cancelConnectingTimeout(resolvedCall.id)
+                    val authStatus = repository.updateCallStatus(resolvedCall.id, "failed")
                         .getOrDefault("failed")
-                    val peer = resolveCallPeer(call)
+                    val peer = resolveCallPeer(resolvedCall)
                     if (peer != null) {
-                        logCallEventOnce(call.id, peer, call.callType, authStatus)
+                        logCallEventOnce(resolvedCall.id, peer, resolvedCall.callType, authStatus)
                     }
                     emitToast(reason)
                 }
             }
         )
 
+        startObservingIceCandidates(resolvedCall.id)
+
         webRtcCallManager.applyRemoteOfferAndCreateAnswer(
-            offerSdp = call.offerSdp,
+            offerSdp = resolvedCall.offerSdp,
             isVideo = isVideo,
             onAnswerReady = { answerSdp ->
                 viewModelScope.launch {
-                    repository.answerCall(call.id, answerSdp)
+                    repository.answerCall(resolvedCall.id, answerSdp)
                         .onFailure { err ->
-                            inFlightAnswerIds.remove(call.id)
-                            _answeringCallIds.value = _answeringCallIds.value - call.id
+                            inFlightAnswerIds.remove(resolvedCall.id)
+                            _answeringCallIds.value = _answeringCallIds.value - resolvedCall.id
                             val msg = err.localizedMessage ?: "Failed to answer call"
                             if (msg.contains("already", ignoreCase = true)) {
-                                _dismissedCallIds.value = _dismissedCallIds.value + call.id
+                                _dismissedCallIds.value = _dismissedCallIds.value + resolvedCall.id
                                 stopWebRtcObservers()
                                 webRtcCallManager.closeSession()
                             } else {
-                                repository.updateCallStatus(call.id, "failed")
+                                repository.updateCallStatus(resolvedCall.id, "failed")
                             }
                             emitToast(msg)
                         }
@@ -1855,6 +2008,9 @@ class PulseGramViewModel(
         trackedCallIds.remove(call.id)
         if (_optimisticOutgoingCall.value?.id == call.id) {
             _optimisticOutgoingCall.value = null
+        }
+        if (_optimisticIncomingCall.value?.id == call.id) {
+            _optimisticIncomingCall.value = null
         }
         if (_recentlyEndedCall.value?.id == call.id) {
             _recentlyEndedCall.value = null
@@ -1913,22 +2069,89 @@ class PulseGramViewModel(
         }
     }
 
-    fun handleIncomingCallIntent(callId: String, action: String) {
+    fun handleIncomingCallIntent(callData: PulseNotificationHelper.IncomingCallIntentData) {
+        handleIncomingCallIntent(
+            callId = callData.callId,
+            action = callData.action,
+            callerName = callData.callerName,
+            callType = callData.callType
+        )
+    }
+
+    fun handleIncomingCallIntent(
+        callId: String,
+        action: String,
+        callerName: String = "PulseGram Caller",
+        callType: String = "voice"
+    ) {
         val cleanId = callId.trim()
         if (cleanId.isEmpty()) return
         cancelRingTimeout(cleanId)
-        PulseNotificationHelper.stopRinging()
-        PulseNotificationHelper.dismissCallNotification(appCtx, cleanId)
+        val latestKnown = latestCallsById[cleanId] ?: activeCallSessionState.value?.takeIf { it.id == cleanId }
+        val normalizedType = if (callType.equals("video", ignoreCase = true)) "video" else "voice"
+
         if (action == "answer") {
+            PulseNotificationHelper.stopRinging()
+            PulseNotificationHelper.dismissCallNotification(appCtx, cleanId)
             _pendingAnswerCallId.value = cleanId
-            val latestKnown = latestCallsById[cleanId] ?: activeCallSessionState.value?.takeIf { it.id == cleanId }
             if (latestKnown != null) {
                 if (latestKnown.status in setOf("missed", "declined", "ended", "failed")) {
                     _pendingAnswerCallId.value = null
                     emitToast("Call already ended")
                 } else if (latestKnown.status == "ringing" && latestKnown.offerSdp.isNotBlank()) {
                     _pendingAnswerCallId.value = null
-                    acceptIncomingCall(latestKnown)
+                    val hasMicPerm = ContextCompat.checkSelfPermission(
+                        appCtx,
+                        Manifest.permission.RECORD_AUDIO
+                    ) == PackageManager.PERMISSION_GRANTED
+                    if (hasMicPerm) {
+                        acceptIncomingCall(latestKnown)
+                    } else {
+                        emitToast("Slide to answer and grant microphone permission")
+                    }
+                }
+            } else {
+                _answeringCallIds.value = _answeringCallIds.value + cleanId
+                _optimisticIncomingCall.value = CallSession(
+                    id = cleanId,
+                    callerId = "incoming_peer",
+                    callerName = callerName.ifBlank { "PulseGram Caller" },
+                    calleeId = currentUserId,
+                    callType = normalizedType,
+                    status = "connecting"
+                )
+                viewModelScope.launch {
+                    delay(12_000L)
+                    if (_optimisticIncomingCall.value?.id == cleanId && latestCallsById[cleanId] == null) {
+                        _optimisticIncomingCall.value = null
+                        _answeringCallIds.value = _answeringCallIds.value - cleanId
+                    }
+                }
+            }
+            return
+        }
+
+        // action == "incoming": popped up via full-screen intent or notification tap
+        if (latestKnown != null && latestKnown.status in setOf("missed", "declined", "ended", "failed")) {
+            PulseNotificationHelper.stopRinging()
+            PulseNotificationHelper.dismissCallNotification(appCtx, cleanId)
+            emitToast("Call already ended")
+            return
+        }
+
+        if (latestKnown == null && cleanId !in _dismissedCallIds.value) {
+            _optimisticIncomingCall.value = CallSession(
+                id = cleanId,
+                callerId = "incoming_peer",
+                callerName = callerName.ifBlank { "PulseGram Caller" },
+                calleeId = currentUserId,
+                callType = normalizedType,
+                status = "ringing"
+            )
+            viewModelScope.launch {
+                delay(12_000L)
+                if (_optimisticIncomingCall.value?.id == cleanId && latestCallsById[cleanId] == null) {
+                    _optimisticIncomingCall.value = null
                 }
             }
         }
@@ -2032,6 +2255,41 @@ class PulseGramViewModel(
         }
     }
 
+    private fun ensureConnectingWatchdog(call: CallSession) {
+        val callId = call.id
+        if (activeConnectingCallId == callId && connectingTimeoutJob?.isActive == true) return
+        connectingTimeoutJob?.cancel()
+        activeConnectingCallId = callId
+        connectingTimeoutJob = viewModelScope.launch {
+            delay(10_000L)
+            if (!isActive || activeConnectingCallId != callId) return@launch
+            if (webRtcCallManager.icePhase.value != WebRtcIcePhase.CONNECTED) {
+                webRtcCallManager.triggerIceRestartIfConnecting()
+            }
+            delay(16_000L)
+            if (!isActive || activeConnectingCallId != callId) return@launch
+            if (webRtcCallManager.icePhase.value != WebRtcIcePhase.CONNECTED &&
+                callId !in _dismissedCallIds.value
+            ) {
+                val authStatus = repository.updateCallStatus(callId, "failed")
+                    .getOrDefault("failed")
+                val peer = resolveCallPeer(call)
+                if (peer != null) {
+                    logCallEventOnce(callId, peer, call.callType, authStatus)
+                }
+                emitToast("WebRTC connection timed out — network or NAT blocked media")
+            }
+        }
+    }
+
+    private fun cancelConnectingTimeout(forCallId: String? = null) {
+        if (forCallId == null || activeConnectingCallId == forCallId) {
+            connectingTimeoutJob?.cancel()
+            connectingTimeoutJob = null
+            activeConnectingCallId = null
+        }
+    }
+
     private fun cancelRingTimeout(forCallId: String? = null) {
         if (forCallId == null || activeTimeoutCallId == forCallId) {
             ringTimeoutJob?.cancel()
@@ -2042,6 +2300,7 @@ class PulseGramViewModel(
 
     private fun stopWebRtcObservers() {
         cancelRingTimeout()
+        cancelConnectingTimeout()
         iceObserverJob?.cancel()
         iceObserverJob = null
         activeIceCallId = null

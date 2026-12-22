@@ -82,13 +82,29 @@ class UxSyncFixesTest {
         assertNotNull("Expected notification to be posted while app is backgrounded", posted)
         val replyAction = posted.actions?.firstOrNull { it.title?.toString() == "Reply" }
         assertNotNull("Expected inline Reply action on direct chat notification", replyAction)
+        val compatReplyAction = NotificationCompat.Action.Builder(
+            0,
+            replyAction?.title,
+            replyAction?.actionIntent
+        ).build()
+        assertNotNull(compatReplyAction)
         val remoteInput = replyAction?.remoteInputs?.firstOrNull {
             it.resultKey == PulseNotificationHelper.KEY_INLINE_REPLY_TEXT
         }
         assertNotNull("Expected RemoteInput with KEY_INLINE_REPLY_TEXT", remoteInput)
+        assertTrue(
+            "Expected quick-reply choices on inline RemoteInput",
+            (remoteInput?.choices?.size ?: 0) >= 3
+        )
         assertEquals(
             NotificationCompat.Action.SEMANTIC_ACTION_REPLY,
             replyAction?.semanticAction
+        )
+        val markReadAction = posted.actions?.firstOrNull { it.title?.toString() == "Mark read" }
+        assertNotNull("Expected Mark read action on direct chat notification", markReadAction)
+        assertEquals(
+            NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ,
+            markReadAction?.semanticAction
         )
         assertEquals("pulse_chat_chat_direct_42", posted.group)
 
@@ -109,7 +125,7 @@ class UxSyncFixesTest {
     }
 
     @Test
-    fun incomingCallNotificationUsesDedicatedFullScreenAndIsolatedGroup() {
+    fun incomingCallNotificationUsesCallStyleFullScreenAndIsolatedGroup() {
         val nm = app.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
         val shadowNm = shadowOf(nm)
         val callId = "call_isolated_99"
@@ -127,9 +143,27 @@ class UxSyncFixesTest {
         assertEquals(NotificationCompat.CATEGORY_CALL, callNotif.category)
         assertNotNull("Expected full-screen intent for incoming call", callNotif.fullScreenIntent)
         assertEquals("pulse_call_$callId", callNotif.group)
-        val actionTitles = callNotif.actions?.map { it.title?.toString().orEmpty() }.orEmpty()
-        assertTrue(actionTitles.contains("Answer"))
-        assertTrue(actionTitles.contains("Decline"))
+        assertEquals(
+            "android.app.Notification\$CallStyle",
+            callNotif.extras.getString(NotificationCompat.EXTRA_TEMPLATE)
+        )
+        assertNotNull(
+            "Expected CallStyle answer PendingIntent in notification extras",
+            @Suppress("DEPRECATION")
+            callNotif.extras.getParcelable<android.app.PendingIntent>(android.app.Notification.EXTRA_ANSWER_INTENT)
+        )
+        assertNotNull(
+            "Expected CallStyle decline PendingIntent in notification extras",
+            @Suppress("DEPRECATION")
+            callNotif.extras.getParcelable<android.app.PendingIntent>(android.app.Notification.EXTRA_DECLINE_INTENT)
+        )
+        assertTrue(
+            "Expected video call flag on CallStyle incoming notification",
+            callNotif.extras.getBoolean(android.app.Notification.EXTRA_CALL_IS_VIDEO, false)
+        )
+
+        val settingsIntent = PulseNotificationHelper.createFullScreenIntentSettingsIntent(app)
+        assertNotNull(settingsIntent.action)
 
         PulseNotificationHelper.dismissCallNotification(app, callId)
     }

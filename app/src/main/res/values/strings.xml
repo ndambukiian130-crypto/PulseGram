@@ -12,4 +12,27 @@
     <string name="no_posts_title">Your feed is quiet</string>
     <string name="default_notification_channel_id">messages</string>
     <string name="notification_channel_messages_name">Messages</string>
+    <string name="call_slide_to_answer">Slide to answer</string>
+    <string name="call_slide_up_to_decline">Slide up to decline</string>
+    <string name="call_popup_settings_title">Full-Screen Call Pop-ups</string>
+    <string name="call_popup_settings_allowed">Incoming voice &amp; video calls pop up over the lock screen</string>
+    <string name="call_popup_settings_restricted">Allow full-screen permission so calls pop up automatically over locked screens</string>
+    <string name="trending_topics_title">TRENDING TOPICS</string>
+    <string name="all_topics_pill">All</string>
+    <string name="clear_filter_label">Clear</string>
+    <string name="hashtag_search_placeholder">Filter by #hashtag or keyword...</string>
+    <string name="no_hashtags_yet_hint">Filter by #tag</string>
+    <string name="feed_tab_all_posts">Feed</string>
+    <string name="feed_tab_private_collection">Private</string>
+    <string name="private_collection_title">Private Collection</string>
+    <string name="private_collection_privacy_note">Private — visible only to you</string>
+    <string name="profile_tab_private_collection">Private</string>
+    <string name="feed_add_comment_prompt">Add a comment…</string>
+    <string name="feed_view_one_comment">View 1 comment</string>
+    <string name="feed_view_all_comments">View all %1$d comments</string>
+    <string name="feed_one_like">1 like</string>
+    <string name="feed_many_likes">%1$d likes</string>
+    <string name="feed_liked_by_you">Liked by you</string>
+    <string name="feed_liked_by_you_and_one">Liked by you and 1 other</string>
+    <string name="feed_liked_by_you_and_others">Liked by you and %1$d others</string>
 </resources>

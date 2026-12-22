@@ -1,15 +1,21 @@
 package com.example.ui.screens
 
 import android.content.Intent
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -47,6 +53,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.LocationOn
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PhotoCamera
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbDown
@@ -66,42 +73,60 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
+import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.buildAnnotatedString
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
+import com.example.R
 import com.example.data.FeedPost
+import com.example.data.HashtagDiscovery
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.PhotoFilter
 import com.example.data.PostComment
 import com.example.data.PublicProfile
 import com.example.data.StatusStory
+import com.example.ui.components.DoubleTapHeartBurstOverlay
 import com.example.ui.components.GhostToggleChip
+import com.example.ui.components.HeartBurstEvent
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
+import com.example.ui.components.QuickHashtagSuggestionRow
 import com.example.ui.components.StatusStrip
+import com.example.ui.components.TopicCountMode
+import com.example.ui.components.TrendingTopicBar
+import com.example.ui.components.buildHashtagAnnotatedString
 import com.example.ui.components.formatRelativeTimestamp
+import com.example.ui.theme.PulseCoral
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -143,6 +168,8 @@ fun FeedTabScreen(
     var showCreatePostSheet by remember { mutableStateOf(false) }
     var showSavedSheet by remember { mutableStateOf(false) }
     var activeCommentPost by remember { mutableStateOf<FeedPost?>(null) }
+    var selectedHashtag by rememberSaveable { mutableStateOf<String?>(null) }
+    var hashtagQuery by rememberSaveable { mutableStateOf("") }
     val resolvedSavedPosts = remember(savedPosts, posts, savedPostIds) {
         if (savedPosts.isNotEmpty()) savedPosts else posts.filter { it.id in savedPostIds }
     }
@@ -153,11 +180,32 @@ fun FeedTabScreen(
         }
     }
 
-    val shouldPrefetchMorePosts by remember(hasMorePosts, isLoadingMorePosts, posts.size) {
+    val trendingTopics = remember(posts, statuses) {
+        HashtagDiscovery.computeTrendingTopics(posts = posts, statuses = statuses)
+    }
+    val suggestedComposerTags = remember(posts, statuses) {
+        HashtagDiscovery.suggestedComposerTags(posts = posts, statuses = statuses)
+    }
+    val hasActiveFilter = !selectedHashtag.isNullOrBlank() || hashtagQuery.isNotBlank()
+    val filteredStatuses = remember(statuses, selectedHashtag, hashtagQuery) {
+        if (!hasActiveFilter) statuses
+        else statuses.filter { HashtagDiscovery.matchesStoryFilter(it, selectedHashtag, hashtagQuery) }
+    }
+    val filteredPosts = remember(posts, selectedHashtag, hashtagQuery) {
+        if (!hasActiveFilter) posts
+        else posts.filter { HashtagDiscovery.matchesPostFilter(it, selectedHashtag, hashtagQuery) }
+    }
+
+    val shouldPrefetchMorePosts by remember(hasMorePosts, isLoadingMorePosts, filteredPosts.size, hasActiveFilter) {
         derivedStateOf {
             val total = listState.layoutInfo.totalItemsCount
             val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0
-            hasMorePosts && !isLoadingMorePosts && posts.isNotEmpty() && total > 3 && lastVisible >= total - 3
+            hasMorePosts &&
+                !isLoadingMorePosts &&
+                !hasActiveFilter &&
+                filteredPosts.isNotEmpty() &&
+                total > 3 &&
+                lastVisible >= total - 3
         }
     }
     LaunchedEffect(shouldPrefetchMorePosts) {
@@ -166,111 +214,187 @@ fun FeedTabScreen(
         }
     }
 
+    var activeFeedTab by rememberSaveable { mutableIntStateOf(0) }
+    BackHandler(enabled = activeFeedTab == 1) { activeFeedTab = 0 }
+
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         floatingActionButton = {
-            FloatingActionButton(
-                onClick = { showCreatePostSheet = true },
-                containerColor = MaterialTheme.colorScheme.secondary,
-                contentColor = MaterialTheme.colorScheme.onSecondary,
-                modifier = Modifier.testTag("create_post_fab")
-            ) {
-                Icon(Icons.Filled.AddPhotoAlternate, contentDescription = "Create photo post")
+            if (activeFeedTab == 0) {
+                FloatingActionButton(
+                    onClick = { showCreatePostSheet = true },
+                    containerColor = MaterialTheme.colorScheme.secondary,
+                    contentColor = MaterialTheme.colorScheme.onSecondary,
+                    modifier = Modifier.testTag("create_post_fab")
+                ) {
+                    Icon(Icons.Filled.AddPhotoAlternate, contentDescription = "Create photo post")
+                }
             }
         }
     ) { innerPadding ->
-        var isRefreshing by remember { mutableStateOf(false) }
-        val coroutineScope = rememberCoroutineScope()
-        PullToRefreshBox(
-            isRefreshing = isRefreshing,
-            onRefresh = {
-                coroutineScope.launch {
-                    isRefreshing = true
-                    onRefresh()
-                    delay(600L)
-                    isRefreshing = false
-                }
-            },
+        Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
         ) {
-            LazyColumn(
-                state = listState,
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(bottom = 88.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
             ) {
-            item(key = "feed_header") {
+                Column {
+                    Text(
+                        text = "PulseFeed",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = MaterialTheme.colorScheme.onBackground
+                    )
+                    Text(
+                        text = if (activeFeedTab == 1) {
+                            "Private Collection • ${resolvedSavedPosts.size} saved"
+                        } else if (hasActiveFilter) {
+                            "${filteredPosts.size} of ${posts.size} posts"
+                        } else {
+                            "${posts.size} ${if (posts.size == 1) "post" else "posts"}"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Column {
-                        Text(
-                            text = "PulseFeed",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        Text(
-                            text = "${posts.size} ${if (posts.size == 1) "post" else "posts"}",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    Surface(
+                        shape = RoundedCornerShape(20.dp),
+                        color = if (activeFeedTab == 1) MaterialTheme.colorScheme.primaryContainer else MaterialTheme.colorScheme.surfaceContainer,
+                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        modifier = Modifier
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clickable { activeFeedTab = if (activeFeedTab == 0) 1 else 0 }
+                            .testTag("open_saved_collection_button")
                     ) {
-                        Surface(
-                            shape = RoundedCornerShape(20.dp),
-                            color = MaterialTheme.colorScheme.surfaceContainer,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
-                            modifier = Modifier
-                                .defaultMinSize(minHeight = 48.dp)
-                                .clickable { showSavedSheet = true }
-                                .testTag("open_saved_collection_button")
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                            ) {
-                                Icon(
-                                    imageVector = if (resolvedSavedPosts.isNotEmpty()) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
-                                    contentDescription = "Open saved posts collection",
-                                    tint = if (resolvedSavedPosts.isNotEmpty()) MaterialTheme.colorScheme.primary
-                                    else MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(18.dp)
-                                )
-                                Text(
-                                    text = "${resolvedSavedPosts.size}",
-                                    style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+                            Icon(
+                                imageVector = if (resolvedSavedPosts.isNotEmpty() || activeFeedTab == 1) Icons.Filled.Bookmark else Icons.Filled.BookmarkBorder,
+                                contentDescription = "Open saved posts collection",
+                                tint = if (activeFeedTab == 1) MaterialTheme.colorScheme.onPrimaryContainer
+                                else if (resolvedSavedPosts.isNotEmpty()) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = "${resolvedSavedPosts.size}",
+                                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.Bold),
+                                color = if (activeFeedTab == 1) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                            )
                         }
-                        GhostToggleChip(
-                            ghostModeEnabled = ghostModeEnabled,
-                            onToggle = onToggleGhostMode
-                        )
                     }
+                    GhostToggleChip(
+                        ghostModeEnabled = ghostModeEnabled,
+                        onToggle = onToggleGhostMode
+                    )
                 }
             }
+
+            TabRow(
+                selectedTabIndex = activeFeedTab,
+                containerColor = MaterialTheme.colorScheme.background,
+                contentColor = MaterialTheme.colorScheme.primary,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("feed_tabs_row")
+            ) {
+                Tab(
+                    selected = activeFeedTab == 0,
+                    onClick = { activeFeedTab = 0 },
+                    text = { Text("Feed") },
+                    modifier = Modifier.testTag("feed_subtab_all")
+                )
+                Tab(
+                    selected = activeFeedTab == 1,
+                    onClick = { activeFeedTab = 1 },
+                    text = {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Lock,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text("Private (${resolvedSavedPosts.size})")
+                        }
+                    },
+                    modifier = Modifier.testTag("feed_subtab_private")
+                )
+            }
+
+            AnimatedContent(
+                targetState = activeFeedTab,
+                transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(140)) },
+                label = "feed_subtab_content",
+                modifier = Modifier.weight(1f)
+            ) { tabIndex ->
+                if (tabIndex == 0) {
+                    var isRefreshing by remember { mutableStateOf(false) }
+                    val coroutineScope = rememberCoroutineScope()
+                    PullToRefreshBox(
+                        isRefreshing = isRefreshing,
+                        onRefresh = {
+                            coroutineScope.launch {
+                                isRefreshing = true
+                                onRefresh()
+                                delay(600L)
+                                isRefreshing = false
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        LazyColumn(
+                            state = listState,
+                            modifier = Modifier.fillMaxSize(),
+                            contentPadding = PaddingValues(bottom = 88.dp)
+                        ) {
 
             item(key = "feed_status_strip") {
                 StatusStrip(
                     myName = myProfile?.displayName ?: "You",
                     myAvatarBase64 = myProfile?.avatarBase64 ?: "",
-                    statuses = statuses,
+                    statuses = filteredStatuses,
                     directoryById = directoryById,
                     currentUserId = currentUserId,
                     onAddStatusClick = onAddStatusClick,
                     onOpenAuthorStatuses = onOpenAuthorStatuses
                 )
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+            }
+
+            item(key = "feed_trending_topics") {
+                TrendingTopicBar(
+                    topics = trendingTopics,
+                    selectedHashtag = selectedHashtag,
+                    searchQuery = hashtagQuery,
+                    totalItemCount = posts.size,
+                    filteredItemCount = filteredPosts.size,
+                    countMode = TopicCountMode.COMBINED,
+                    testTagPrefix = "feed",
+                    onSelectHashtag = { tag ->
+                        selectedHashtag = tag
+                    },
+                    onSearchQueryChange = { q -> hashtagQuery = q },
+                    onClearAll = {
+                        selectedHashtag = null
+                        hashtagQuery = ""
+                    }
+                )
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
             }
 
             if (posts.isEmpty()) {
@@ -311,8 +435,58 @@ fun FeedTabScreen(
                         }
                     }
                 }
+            } else if (filteredPosts.isEmpty()) {
+                item(key = "empty_filtered_feed") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(32.dp)
+                            .testTag("feed_empty_filtered_state"),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PhotoCamera,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(44.dp)
+                        )
+                        Spacer(modifier = Modifier.height(10.dp))
+                        Text(
+                            text = if (!selectedHashtag.isNullOrBlank()) {
+                                "No photo posts tagged #$selectedHashtag"
+                            } else {
+                                "No matching photo posts"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = if (filteredStatuses.isNotEmpty()) {
+                                "${filteredStatuses.size} matching ${if (filteredStatuses.size == 1) "story is" else "stories are"} in the strip above."
+                            } else {
+                                "Try another trending topic or clear the active hashtag filter."
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(14.dp))
+                        OutlinedButton(
+                            onClick = {
+                                selectedHashtag = null
+                                hashtagQuery = ""
+                            },
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("feed_reset_filter_button")
+                        ) {
+                            Text("Show all posts")
+                        }
+                    }
+                }
             } else {
-                items(posts, key = { it.id }) { post ->
+                items(filteredPosts, key = { it.id }) { post ->
                     val liveAuthor = directoryById[post.authorId]
                     val isLiked = currentUserId in post.likedByUids
                     val isSaved = post.id in savedPostIds
@@ -349,6 +523,12 @@ fun FeedTabScreen(
                                     avatarBase64 = post.authorAvatarBase64
                                 )
                                 onOpenUserProfile(target)
+                            }
+                        },
+                        onHashtagClick = { tag ->
+                            selectedHashtag = if (selectedHashtag == tag) null else tag
+                            coroutineScope.launch {
+                                listState.animateScrollToItem(0)
                             }
                         }
                     )
@@ -394,12 +574,37 @@ fun FeedTabScreen(
                     }
                 }
             }
+        }
+    }
+} else {
+    Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                PrivateSavedCollectionBody(
+                    savedPosts = resolvedSavedPosts,
+                    savedPostTags = savedPostTags,
+                    fullHeightTab = true,
+                    onOpenPost = { post ->
+                        activeCommentPost = post
+                        onOpenComments(post)
+                    },
+                    onRemoveBookmark = { post ->
+                        onToggleSave(post, true)
+                    },
+                    onUpdatePostTags = onUpdateSavedPostTags,
+                    onBrowseFeed = { activeFeedTab = 0 }
+                )
             }
         }
     }
+    }
+}
 
     if (showCreatePostSheet) {
         CreatePostSheet(
+            suggestedTags = suggestedComposerTags,
             onDismiss = { showCreatePostSheet = false },
             onPublish = { caption, location, b64 ->
                 onCreatePost(caption, location, b64) {
@@ -450,16 +655,14 @@ fun FeedPostCard(
     onSaveClick: () -> Unit,
     onDeleteClick: () -> Unit,
     onShareClick: () -> Unit,
-    onAuthorClick: () -> Unit = {}
+    onAuthorClick: () -> Unit = {},
+    onHashtagClick: ((String) -> Unit)? = null
 ) {
-    var showBurstHeart by remember { mutableStateOf(false) }
-
-    LaunchedEffect(showBurstHeart) {
-        if (showBurstHeart) {
-            delay(750)
-            showBurstHeart = false
-        }
-    }
+    val haptics = LocalHapticFeedback.current
+    val latestOnDoubleTapLike by rememberUpdatedState(onDoubleTapLike)
+    val heartBursts = remember(post.id) { mutableStateListOf<HeartBurstEvent>() }
+    var photoContainerSize by remember(post.id) { mutableStateOf(IntSize.Zero) }
+    var nextBurstId by remember(post.id) { mutableLongStateOf(0L) }
 
     Column(
         modifier = Modifier
@@ -522,14 +725,19 @@ fun FeedPostCard(
                 .fillMaxWidth()
                 .height(300.dp)
                 .background(MaterialTheme.colorScheme.surfaceContainer)
+                .onSizeChanged { photoContainerSize = it }
                 .pointerInput(post.id) {
                     detectTapGestures(
-                        onDoubleTap = {
-                            showBurstHeart = true
-                            onDoubleTapLike()
+                        onDoubleTap = { tapOffset ->
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            val id = nextBurstId++
+                            val tilt = if (id % 2L == 0L) -12f else 12f
+                            heartBursts.add(HeartBurstEvent(id = id, offset = tapOffset, tiltDeg = tilt))
+                            latestOnDoubleTapLike()
                         }
                     )
-                },
+                }
+                .testTag("feed_post_photo_${post.id}"),
             contentAlignment = Alignment.Center
         ) {
             PulseMediaImage(
@@ -538,18 +746,13 @@ fun FeedPostCard(
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()
             )
-            androidx.compose.animation.AnimatedVisibility(
-                visible = showBurstHeart,
-                enter = scaleIn(animationSpec = spring()) + fadeIn(),
-                exit = scaleOut() + fadeOut()
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Favorite,
-                    contentDescription = null,
-                    tint = Color(0xFFFF3067),
-                    modifier = Modifier.size(92.dp)
-                )
-            }
+            DoubleTapHeartBurstOverlay(
+                bursts = heartBursts.toList(),
+                containerSize = photoContainerSize,
+                onBurstFinished = { finishedId ->
+                    heartBursts.removeAll { it.id == finishedId }
+                }
+            )
         }
 
         Row(
@@ -558,14 +761,34 @@ fun FeedPostCard(
                 .padding(horizontal = 6.dp, vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
+            val likeIconScale by animateFloatAsState(
+                targetValue = if (isLiked) 1.16f else 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                ),
+                label = "like_icon_scale"
+            )
+            val likeIconColor by animateColorAsState(
+                targetValue = if (isLiked) PulseCoral else MaterialTheme.colorScheme.onBackground,
+                animationSpec = tween(durationMillis = 200),
+                label = "like_icon_color"
+            )
             IconButton(
-                onClick = onLikeClick,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onLikeClick()
+                },
                 modifier = Modifier.testTag("like_post_${post.id}")
             ) {
                 Icon(
                     imageVector = if (isLiked) Icons.Filled.Favorite else Icons.Filled.FavoriteBorder,
-                    contentDescription = "Like post",
-                    tint = if (isLiked) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onBackground
+                    contentDescription = if (isLiked) "Unlike post" else "Like post",
+                    tint = likeIconColor,
+                    modifier = Modifier.graphicsLayer {
+                        scaleX = likeIconScale
+                        scaleY = likeIconScale
+                    }
                 )
             }
             Text(
@@ -574,7 +797,10 @@ fun FeedPostCard(
                 color = MaterialTheme.colorScheme.onBackground
             )
             Spacer(modifier = Modifier.width(6.dp))
-            IconButton(onClick = onCommentClick) {
+            IconButton(
+                onClick = onCommentClick,
+                modifier = Modifier.testTag("comment_post_${post.id}")
+            ) {
                 Icon(
                     imageVector = Icons.Filled.ChatBubbleOutline,
                     contentDescription = "Comments",
@@ -586,7 +812,10 @@ fun FeedPostCard(
                 style = MaterialTheme.typography.labelLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
-            IconButton(onClick = onShareClick) {
+            IconButton(
+                onClick = onShareClick,
+                modifier = Modifier.testTag("share_post_${post.id}")
+            ) {
                 Icon(
                     imageVector = Icons.Filled.Share,
                     contentDescription = "Share post",
@@ -595,12 +824,18 @@ fun FeedPostCard(
             }
             Spacer(modifier = Modifier.weight(1f))
             val bookmarkScale by animateFloatAsState(
-                targetValue = if (isSaved) 1.15f else 1f,
-                animationSpec = spring(dampingRatio = 0.5f, stiffness = 500f),
+                targetValue = if (isSaved) 1.16f else 1f,
+                animationSpec = spring(
+                    dampingRatio = Spring.DampingRatioMediumBouncy,
+                    stiffness = Spring.StiffnessMedium
+                ),
                 label = "bookmark_bounce"
             )
             IconButton(
-                onClick = onSaveClick,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onSaveClick()
+                },
                 modifier = Modifier.testTag("bookmark_post_${post.id}")
             ) {
                 Icon(
@@ -615,20 +850,59 @@ fun FeedPostCard(
             }
         }
 
-        if (post.caption.isNotBlank()) {
+        if (post.likesCount > 0L) {
+            val likesSummary = when {
+                isLiked && post.likesCount <= 1L -> stringResource(R.string.feed_liked_by_you)
+                isLiked && post.likesCount == 2L -> stringResource(R.string.feed_liked_by_you_and_one)
+                isLiked -> stringResource(R.string.feed_liked_by_you_and_others, post.likesCount - 1L)
+                post.likesCount == 1L -> stringResource(R.string.feed_one_like)
+                else -> stringResource(R.string.feed_many_likes, post.likesCount)
+            }
             Text(
-                text = buildAnnotatedString {
-                    withStyle(SpanStyle(fontWeight = FontWeight.Bold)) {
-                        append("@${post.authorHandle} ")
-                    }
-                    append(post.caption)
-                },
-                style = MaterialTheme.typography.bodyMedium,
+                text = likesSummary,
+                style = MaterialTheme.typography.labelLarge.copy(fontWeight = FontWeight.SemiBold),
                 color = MaterialTheme.colorScheme.onBackground,
-                modifier = Modifier.padding(horizontal = 16.dp)
+                modifier = Modifier
+                    .padding(horizontal = 16.dp, vertical = 2.dp)
+                    .testTag("likes_summary_post_${post.id}")
             )
         }
-        Spacer(modifier = Modifier.height(10.dp))
+
+        if (post.caption.isNotBlank()) {
+            Text(
+                text = buildHashtagAnnotatedString(
+                    authorPrefix = "@${post.authorHandle}",
+                    text = post.caption,
+                    baseColor = MaterialTheme.colorScheme.onBackground,
+                    hashtagColor = MaterialTheme.colorScheme.primary,
+                    onHashtagClick = onHashtagClick
+                ),
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onBackground,
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 2.dp)
+            )
+        }
+
+        val commentsPrompt = when {
+            post.commentsCount <= 0L -> stringResource(R.string.feed_add_comment_prompt)
+            post.commentsCount == 1L -> stringResource(R.string.feed_view_one_comment)
+            else -> stringResource(R.string.feed_view_all_comments, post.commentsCount)
+        }
+        Box(
+            contentAlignment = Alignment.CenterStart,
+            modifier = Modifier
+                .fillMaxWidth()
+                .defaultMinSize(minHeight = 48.dp)
+                .clickable(onClick = onCommentClick)
+                .padding(horizontal = 16.dp)
+                .testTag("view_comments_post_${post.id}")
+        ) {
+            Text(
+                text = commentsPrompt,
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
         HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
     }
 }
@@ -636,6 +910,7 @@ fun FeedPostCard(
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun CreatePostSheet(
+    suggestedTags: List<String> = HashtagDiscovery.STARTER_TAGS,
     onDismiss: () -> Unit,
     onPublish: (caption: String, location: String, imageBase64: String?) -> Unit
 ) {
@@ -780,12 +1055,22 @@ private fun CreatePostSheet(
             OutlinedTextField(
                 value = caption,
                 onValueChange = { caption = it },
-                placeholder = { Text("Write a caption...") },
+                placeholder = { Text("Write a caption (use #hashtags for discovery)...") },
                 maxLines = 3,
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("post_caption_input")
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            QuickHashtagSuggestionRow(
+                suggestedTags = suggestedTags,
+                currentText = caption,
+                darkSurface = false,
+                testTagPrefix = "create_post",
+                onTagTap = { tag ->
+                    caption = HashtagDiscovery.appendHashtagToText(caption, tag)
+                }
             )
             Spacer(modifier = Modifier.height(8.dp))
             OutlinedTextField(

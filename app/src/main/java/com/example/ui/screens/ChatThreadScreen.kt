@@ -58,6 +58,8 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
@@ -162,6 +164,7 @@ import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -1131,6 +1134,31 @@ fun ChatThreadScreen(
 
                 val canSend = inputText.isNotBlank() || pendingImageBase64 != null
                 val showSendButton = canSend && !recordingState.isRecording
+                val sendCurrentMessage: () -> Unit = {
+                    if (showSendButton) {
+                        val now = android.os.SystemClock.elapsedRealtime()
+                        val textSnap = inputText
+                        val imageSnap = pendingImageBase64
+                        val replyIdSnap = replyTarget?.id
+                        val replyPreviewSnap = replyTarget?.text?.ifBlank { "Photo" }
+                        val fingerprint = "${chat.id}|${textSnap.trim()}|${imageSnap?.hashCode() ?: 0}"
+                        if (!(now - lastSendClickMs < 400L && fingerprint == lastSendFingerprint)) {
+                            lastSendClickMs = now
+                            lastSendFingerprint = fingerprint
+                            pttHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            inputText = ""
+                            pendingImageBase64 = null
+                            replyTarget = null
+                            showEmojiDrawer = false
+                            onSendMessage(
+                                textSnap,
+                                imageSnap,
+                                replyIdSnap,
+                                replyPreviewSnap
+                            )
+                        }
+                    }
+                }
                 val currentIsRecording by rememberUpdatedState(recordingState.isRecording)
                 val currentReplyTarget by rememberUpdatedState(replyTarget)
                 val currentOnStartVoice by rememberUpdatedState(onStartVoiceRecording)
@@ -1360,6 +1388,8 @@ fun ChatThreadScreen(
                                 }
                             } else null,
                             maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                            keyboardActions = KeyboardActions(onSend = { sendCurrentMessage() }),
                             shape = RoundedCornerShape(24.dp),
                             colors = OutlinedTextFieldDefaults.colors(
                                 focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
@@ -1382,29 +1412,7 @@ fun ChatThreadScreen(
                             modifier = Modifier
                                 .size(48.dp)
                                 .clip(CircleShape)
-                                .clickable {
-                                    val now = android.os.SystemClock.elapsedRealtime()
-                                    val textSnap = inputText
-                                    val imageSnap = pendingImageBase64
-                                    val replyIdSnap = replyTarget?.id
-                                    val replyPreviewSnap = replyTarget?.text?.ifBlank { "Photo" }
-                                    val fingerprint = "${chat.id}|${textSnap.trim()}|${imageSnap?.hashCode() ?: 0}"
-                                    if (now - lastSendClickMs < 400L && fingerprint == lastSendFingerprint) {
-                                        return@clickable
-                                    }
-                                    lastSendClickMs = now
-                                    lastSendFingerprint = fingerprint
-                                    inputText = ""
-                                    pendingImageBase64 = null
-                                    replyTarget = null
-                                    showEmojiDrawer = false
-                                    onSendMessage(
-                                        textSnap,
-                                        imageSnap,
-                                        replyIdSnap,
-                                        replyPreviewSnap
-                                    )
-                                }
+                                .clickable(onClick = sendCurrentMessage)
                                 .testTag("chat_send_button")
                         ) {
                             Box(contentAlignment = Alignment.Center) {

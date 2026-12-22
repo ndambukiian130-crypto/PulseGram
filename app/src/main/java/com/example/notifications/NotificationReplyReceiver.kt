@@ -7,6 +7,7 @@ import android.content.Intent
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import com.example.MainActivity
@@ -22,19 +23,21 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
+import java.util.UUID
 
 class NotificationReplyReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent?) {
-        if (intent == null || intent.action != PulseNotificationHelper.ACTION_INLINE_REPLY) return
-        val remoteInputResults = RemoteInput.getResultsFromIntent(intent) ?: return
-        val replyText = remoteInputResults
-            .getCharSequence(PulseNotificationHelper.KEY_INLINE_REPLY_TEXT)
-            ?.toString()
-            ?.trim()
-            .orEmpty()
+        if (intent == null) return
+        val action = intent.action ?: return
+        if (action != PulseNotificationHelper.ACTION_INLINE_REPLY &&
+            action != PulseNotificationHelper.ACTION_MARK_READ
+        ) {
+            return
+        }
+
         val chatId = PulseNotificationHelper.extractChatIdFromIntent(intent)?.trim().orEmpty()
-        if (chatId.isEmpty() || replyText.isEmpty()) return
+        if (chatId.isEmpty()) return
 
         val senderTitle = intent.getStringExtra(PulseNotificationHelper.EXTRA_SENDER_NAME)
             ?.trim()
@@ -44,6 +47,19 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             PulseNotificationHelper.EXTRA_NOTIFICATION_ID,
             chatId.hashCode() and 0x7FFFFFFF
         )
+
+        if (action == PulseNotificationHelper.ACTION_MARK_READ) {
+            handleMarkRead(context.applicationContext, chatId, notificationId)
+            return
+        }
+
+        val remoteInputResults = RemoteInput.getResultsFromIntent(intent) ?: return
+        val replyText = remoteInputResults
+            .getCharSequence(PulseNotificationHelper.KEY_INLINE_REPLY_TEXT)
+            ?.toString()
+            ?.trim()
+            .orEmpty()
+        if (replyText.isEmpty()) return
 
         val appCtx = context.applicationContext
         val pendingResult = goAsync()
@@ -90,14 +106,34 @@ class NotificationReplyReceiver : BroadcastReceiver() {
                         username = user.email?.substringBefore("@")?.takeIf { it.isNotBlank() } ?: "pulse_user"
                     )
 
-                val clientReplyId = "reply_${(chatId + "|" + notificationId + "|" + replyText).hashCode().toUInt()}"
+                val ghostMode = runCatching {
+                    db.collection("users").document(uid).get().await().getBoolean("ghostMode") ?: false
+                }.getOrDefault(false)
+
+                val clientReplyId = "reply_${UUID.randomUUID().toString().replace("-", "").take(16)}"
                 repository.sendMessage(
                     chat = chat,
                     myProfile = myProfile,
                     text = replyText,
                     clientMessageId = clientReplyId
                 ).onSuccess {
-                    runCatching { NotificationManagerCompat.from(appCtx).cancel(notificationId) }
+                    if (!ghostMode) {
+                        runCatching {
+                            repository.markChatOpened(
+                                chat = chat,
+                                currentMessages = emptyList(),
+                                myGhostMode = false
+                            )
+                        }
+                    }
+
+                    postReplyConfirmation(
+                        context = appCtx,
+                        chatId = chatId,
+                        title = senderTitle,
+                        replyText = replyText,
+                        notificationId = notificationId
+                    )
 
                     val pushSender = HttpPushNotificationSender()
                     if (pushSender.isConfigured) {
@@ -146,6 +182,79 @@ class NotificationReplyReceiver : BroadcastReceiver() {
             } finally {
                 pendingResult.finish()
             }
+        }
+    }
+
+    private fun handleMarkRead(
+        appCtx: Context,
+        chatId: String,
+        notificationId: Int
+    ) {
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                runCatching { NotificationManagerCompat.from(appCtx).cancel(notificationId) }
+                val user = Firebase.auth.currentUser ?: return@launch
+                val uid = user.uid
+                val dbId = appCtx.getString(R.string.firestore_database_id)
+                val db = FirebaseFirestore.getInstance(dbId)
+                val repository = PulseGramRepository(db, Firebase.auth)
+                val chatSnap = db.collection("chats").document(chatId).get().await()
+                val chat = chatSnap.toObject(ChatThread::class.java)?.copy(id = chatId) ?: return@launch
+                if (uid !in chat.participantIds) return@launch
+                val ghostMode = runCatching {
+                    db.collection("users").document(uid).get().await().getBoolean("ghostMode") ?: false
+                }.getOrDefault(false)
+                repository.markChatOpened(
+                    chat = chat,
+                    currentMessages = emptyList(),
+                    myGhostMode = ghostMode
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "Error marking chat read from notification", e)
+            } finally {
+                pendingResult.finish()
+            }
+        }
+    }
+
+    private fun postReplyConfirmation(
+        context: Context,
+        chatId: String,
+        title: String,
+        replyText: String,
+        notificationId: Int
+    ) {
+        PulseNotificationHelper.ensureChannels(context)
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(PulseNotificationHelper.EXTRA_CHAT_ID, chatId)
+        }
+        val contentIntent = PendingIntent.getActivity(
+            context,
+            chatId.hashCode() and 0x7FFFFFFF,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val mePerson = Person.Builder().setName("You").build()
+        val style = NotificationCompat.MessagingStyle(mePerson)
+            .addMessage(replyText, System.currentTimeMillis(), mePerson)
+        val notification = NotificationCompat.Builder(context, PulseNotificationHelper.CHANNEL_MESSAGES)
+            .setSmallIcon(R.drawable.ic_stat_pulsegram)
+            .setColor(ContextCompat.getColor(context, R.color.pulse_notification_accent))
+            .setContentTitle(title)
+            .setContentText("You: $replyText")
+            .setStyle(style)
+            .setRemoteInputHistory(arrayOf(replyText))
+            .setOnlyAlertOnce(true)
+            .setSilent(true)
+            .setAutoCancel(true)
+            .setTimeoutAfter(2_800L)
+            .setGroup("pulse_chat_$chatId")
+            .setContentIntent(contentIntent)
+            .build()
+        runCatching {
+            NotificationManagerCompat.from(context).notify(notificationId, notification)
         }
     }
 

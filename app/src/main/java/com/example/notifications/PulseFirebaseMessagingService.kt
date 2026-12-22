@@ -18,9 +18,11 @@ import android.os.PowerManager
 import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
+import android.provider.Settings
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
+import androidx.core.app.Person
 import androidx.core.app.RemoteInput
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
@@ -54,6 +56,7 @@ object PulseNotificationHelper {
     const val ACTION_DECLINE_CALL = "com.example.notifications.ACTION_DECLINE_CALL"
     const val ACTION_STOP_RINGING = "com.example.notifications.ACTION_STOP_RINGING"
     const val ACTION_INLINE_REPLY = "com.example.notifications.ACTION_INLINE_REPLY"
+    const val ACTION_MARK_READ = "com.example.notifications.ACTION_MARK_READ"
     const val KEY_INLINE_REPLY_TEXT = "key_inline_reply_text"
     private const val FCM_PREFS = "pulsegram_fcm_prefs"
     private const val KEY_PENDING_TOKEN = "pending_fcm_token"
@@ -580,12 +583,14 @@ object PulseNotificationHelper {
             else -> AudioManager.STREAM_NOTIFICATION
         }
 
+        val displayTitle = title.ifBlank { "PulseGram" }
+        val displayBody = body.ifBlank { "New message" }
+
         val builder = NotificationCompat.Builder(context, resolvedChannel)
             .setSmallIcon(R.drawable.ic_stat_pulsegram)
             .setColor(ContextCompat.getColor(context, R.color.pulse_notification_accent))
-            .setContentTitle(title.ifBlank { "PulseGram" })
-            .setContentText(body.ifBlank { "New message" })
-            .setStyle(NotificationCompat.BigTextStyle().bigText(body.ifBlank { "New message" }))
+            .setContentTitle(displayTitle)
+            .setContentText(displayBody)
             .setCategory(if (resolvedChannel == CHANNEL_SOCIAL) NotificationCompat.CATEGORY_EVENT else NotificationCompat.CATEGORY_MESSAGE)
             .setPriority(NotificationCompat.PRIORITY_HIGH)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
@@ -599,10 +604,16 @@ object PulseNotificationHelper {
             .setContentIntent(pendingIntent)
 
         if (isDirectChatNotification) {
+            val mePerson = Person.Builder().setName("You").build()
+            val senderPerson = Person.Builder().setName(displayTitle).build()
+            val messagingStyle = NotificationCompat.MessagingStyle(mePerson)
+                .addMessage(displayBody, System.currentTimeMillis(), senderPerson)
+            builder.setStyle(messagingStyle)
+
             val replyIntent = Intent(context, NotificationReplyReceiver::class.java).apply {
                 action = ACTION_INLINE_REPLY
                 putExtra(EXTRA_CHAT_ID, cleanChatId)
-                putExtra(EXTRA_SENDER_NAME, title.take(80))
+                putExtra(EXTRA_SENDER_NAME, displayTitle.take(80))
                 putExtra(EXTRA_NOTIFICATION_ID, notificationId)
             }
             val replyFlags = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -617,7 +628,8 @@ object PulseNotificationHelper {
                 replyFlags
             )
             val remoteInput = RemoteInput.Builder(KEY_INLINE_REPLY_TEXT)
-                .setLabel("Reply to ${title.ifBlank { "message" }.take(28)}...")
+                .setLabel("Reply to ${displayTitle.take(28)}...")
+                .setChoices(arrayOf("On my way 👍", "Sounds good!", "Ok", "Call you soon"))
                 .build()
             val replyAction = NotificationCompat.Action.Builder(
                 android.R.drawable.ic_menu_send,
@@ -626,9 +638,34 @@ object PulseNotificationHelper {
             )
                 .addRemoteInput(remoteInput)
                 .setAllowGeneratedReplies(true)
+                .setShowsUserInterface(false)
                 .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_REPLY)
                 .build()
             builder.addAction(replyAction)
+
+            val markReadIntent = Intent(context, NotificationReplyReceiver::class.java).apply {
+                action = ACTION_MARK_READ
+                putExtra(EXTRA_CHAT_ID, cleanChatId)
+                putExtra(EXTRA_SENDER_NAME, displayTitle.take(80))
+                putExtra(EXTRA_NOTIFICATION_ID, notificationId)
+            }
+            val markReadPendingIntent = PendingIntent.getBroadcast(
+                context,
+                (cleanChatId + "_mark_read").hashCode() and 0x7FFFFFFF,
+                markReadIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+            val markReadAction = NotificationCompat.Action.Builder(
+                android.R.drawable.ic_menu_view,
+                "Mark read",
+                markReadPendingIntent
+            )
+                .setShowsUserInterface(false)
+                .setSemanticAction(NotificationCompat.Action.SEMANTIC_ACTION_MARK_AS_READ)
+                .build()
+            builder.addAction(markReadAction)
+        } else {
+            builder.setStyle(NotificationCompat.BigTextStyle().bigText(displayBody))
         }
 
         val notification = builder.build()
@@ -814,11 +851,22 @@ object PulseNotificationHelper {
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
+        val callerPerson = Person.Builder()
+            .setName(callerName.ifBlank { "PulseGram Caller" })
+            .setImportant(true)
+            .build()
+
+        val callStyle = NotificationCompat.CallStyle
+            .forIncomingCall(callerPerson, declinePending, answerPending)
+            .setIsVideo(isVideo)
+
         val builder = NotificationCompat.Builder(context, channelId)
             .setSmallIcon(R.drawable.ic_stat_pulsegram)
             .setColor(ContextCompat.getColor(context, R.color.pulse_notification_accent))
             .setContentTitle(title)
             .setContentText(body)
+            .setStyle(callStyle)
+            .addPerson(callerPerson)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -840,13 +888,33 @@ object PulseNotificationHelper {
             .setFullScreenIntent(fullScreenPending, true)
             .setContentIntent(fullScreenPending)
             .setDeleteIntent(deletePending)
-            .addAction(android.R.drawable.ic_menu_call, "Answer", answerPending)
-            .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Decline", declinePending)
 
         try {
             NotificationManagerCompat.from(context).notify(notificationId, builder.build())
         } catch (se: SecurityException) {
             Log.w("PulseNotify", "Failed to post incoming call notification", se)
+        }
+    }
+
+    fun canUseFullScreenCallPopup(context: Context): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            NotificationManagerCompat.from(context).canUseFullScreenIntent()
+        } else {
+            true
+        }
+    }
+
+    fun createFullScreenIntentSettingsIntent(context: Context): Intent {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT).apply {
+                data = Uri.parse("package:${context.packageName}")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
         }
     }
 

@@ -24,9 +24,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -39,6 +41,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -83,6 +87,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -115,8 +120,6 @@ import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import androidx.compose.foundation.layout.PaddingValues
-import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
@@ -124,6 +127,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.FeedPost
+import com.example.data.HashtagDiscovery
 import com.example.data.PostComment
 import com.example.data.PublicProfile
 import com.example.data.PulseGramRepository
@@ -422,14 +426,43 @@ private fun PulseGramMainHost(
         return
     }
 
+    LaunchedEffect(pendingIncomingCall, lockCheckedOnLaunch) {
+        val callData = pendingIncomingCall ?: return@LaunchedEffect
+        if (!lockCheckedOnLaunch) return@LaunchedEffect
+        viewModel.handleIncomingCallIntent(callData)
+        onPendingIncomingCallConsumed()
+    }
+
     if (isAppLocked && biometricLockEnabled) {
-        BiometricLockOverlay(
-            onUnlocked = { isAppLocked = false },
-            onDisableUnavailableLock = {
-                viewModel.toggleBiometricLock(false)
-                isAppLocked = false
-            }
-        )
+        val callWhileLocked = activeCall
+        if (callWhileLocked != null) {
+            CallOverlayScreen(
+                call = callWhileLocked,
+                currentUserId = currentUserId,
+                webRtcCallManager = viewModel.webRtcCallManager,
+                icePhase = icePhase,
+                diagnosticNote = callDiagnosticNote,
+                isMuted = isCallMuted,
+                isSpeakerOn = isCallSpeakerOn,
+                hasRemoteVideo = hasRemoteVideo,
+                isCameraOff = isCameraOff,
+                isFrontCamera = isFrontCamera,
+                onAccept = { viewModel.acceptIncomingCall(callWhileLocked) },
+                onDeclineOrEnd = { viewModel.declineOrEndCall(callWhileLocked) },
+                onToggleMute = { viewModel.toggleCallMute() },
+                onToggleSpeaker = { viewModel.toggleCallSpeaker() },
+                onToggleCamera = { viewModel.toggleCallCamera() },
+                onSwitchCamera = { viewModel.switchCallCamera() }
+            )
+        } else {
+            BiometricLockOverlay(
+                onUnlocked = { isAppLocked = false },
+                onDisableUnavailableLock = {
+                    viewModel.toggleBiometricLock(false)
+                    isAppLocked = false
+                }
+            )
+        }
         return
     }
 
@@ -469,12 +502,7 @@ private fun PulseGramMainHost(
         onPendingNotificationChatConsumed()
     }
 
-    LaunchedEffect(pendingIncomingCall, lockCheckedOnLaunch, isAppLocked, biometricLockEnabled) {
-        val callData = pendingIncomingCall ?: return@LaunchedEffect
-        if (!lockCheckedOnLaunch || (isAppLocked && biometricLockEnabled)) return@LaunchedEffect
-        viewModel.handleIncomingCallIntent(callData.callId, callData.action)
-        onPendingIncomingCallConsumed()
-    }
+    // (pendingIncomingCall handled above so full-screen incoming calls wake even over biometric lock)
 
     LaunchedEffect(openChat?.id, activeMessages, ghostModeEnabled) {
         val chat = openChat ?: return@LaunchedEffect
@@ -843,7 +871,10 @@ private fun PulseGramMainHost(
                                             posts = posts,
                                             savedPosts = savedPosts,
                                             savedPostIds = savedPostIds,
+                                            savedPostTags = savedPostTags,
                                             onOpenPost = { post -> inspectedPost = post },
+                                            onRemoveBookmark = { post -> viewModel.toggleSave(post.id, true) },
+                                            onUpdateSavedPostTags = { postId, tags -> viewModel.updateSavedPostTags(postId, tags) },
                                             followersProfiles = followersProfiles,
                                             followingProfiles = followingProfiles,
                                             followingIds = followingIds,
@@ -908,7 +939,7 @@ private fun PulseGramMainHost(
             }
         }
 
-        // Animated in-app pop-up notification banner for incoming messages
+        // Animated in-app pop-up notification banner with inline Reply + Send controls
         AnimatedVisibility(
             visible = inAppBanner != null && activeCall == null,
             enter = slideInVertically { -it } + fadeIn(),
@@ -919,6 +950,10 @@ private fun PulseGramMainHost(
                 .padding(horizontal = 14.dp, vertical = 10.dp)
         ) {
             inAppBanner?.let { banner ->
+                var isBannerReplying by remember(banner.id) { mutableStateOf(false) }
+                var bannerReplyText by remember(banner.id) { mutableStateOf("") }
+                var isSendingBannerReply by remember(banner.id) { mutableStateOf(false) }
+
                 Surface(
                     shape = RoundedCornerShape(18.dp),
                     color = MaterialTheme.colorScheme.surfaceContainer,
@@ -937,35 +972,148 @@ private fun PulseGramMainHost(
                         }
                         .testTag("in_app_notification_banner")
                 ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        PulseAvatar(
-                            name = banner.title,
-                            colorSeed = banner.colorSeed,
-                            avatarBase64 = banner.avatarBase64,
-                            size = 40.dp
-                        )
-                        Spacer(modifier = Modifier.width(12.dp))
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = banner.title,
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            PulseAvatar(
+                                name = banner.title,
+                                colorSeed = banner.colorSeed,
+                                avatarBase64 = banner.avatarBase64,
+                                size = 40.dp
                             )
-                            Text(
-                                text = banner.body,
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = banner.title,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = banner.body,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            TextButton(
+                                onClick = {
+                                    isBannerReplying = !isBannerReplying
+                                    if (isBannerReplying) {
+                                        viewModel.pauseInAppBannerAutoHide()
+                                    }
+                                },
+                                modifier = Modifier
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .testTag("in_app_banner_reply_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.Reply,
+                                    contentDescription = "Reply from pop-up notification",
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Reply")
+                            }
+                            IconButton(
+                                onClick = { viewModel.dismissInAppBanner() },
+                                modifier = Modifier.testTag("in_app_banner_dismiss_button")
+                            ) {
+                                Icon(Icons.Filled.Close, contentDescription = "Dismiss notification")
+                            }
                         }
-                        IconButton(onClick = { viewModel.dismissInAppBanner() }) {
-                            Icon(Icons.Filled.Close, contentDescription = "Dismiss notification")
+
+                        AnimatedVisibility(visible = isBannerReplying) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(top = 8.dp),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                LazyRow(
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    contentPadding = PaddingValues(vertical = 2.dp)
+                                ) {
+                                    items(listOf("On my way 👍", "Sounds good!", "Ok", "Call you soon")) { quickText ->
+                                        Surface(
+                                            shape = CircleShape,
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
+                                            modifier = Modifier
+                                                .defaultMinSize(minHeight = 48.dp)
+                                                .clip(CircleShape)
+                                                .clickable(enabled = !isSendingBannerReply) {
+                                                    isSendingBannerReply = true
+                                                    viewModel.sendQuickReplyFromBanner(banner.chatId, quickText) {
+                                                        isSendingBannerReply = false
+                                                    }
+                                                }
+                                        ) {
+                                            Box(
+                                                contentAlignment = Alignment.Center,
+                                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                                            ) {
+                                                Text(
+                                                    text = quickText,
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = MaterialTheme.colorScheme.onPrimaryContainer
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                    modifier = Modifier.fillMaxWidth()
+                                ) {
+                                    OutlinedTextField(
+                                        value = bannerReplyText,
+                                        onValueChange = { bannerReplyText = it },
+                                        placeholder = { Text("Write a reply...") },
+                                        singleLine = true,
+                                        enabled = !isSendingBannerReply,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .testTag("in_app_banner_reply_input")
+                                    )
+                                    Button(
+                                        onClick = {
+                                            val textToSend = bannerReplyText.trim()
+                                            if (textToSend.isNotEmpty() && !isSendingBannerReply) {
+                                                isSendingBannerReply = true
+                                                viewModel.sendQuickReplyFromBanner(banner.chatId, textToSend) { ok ->
+                                                    isSendingBannerReply = false
+                                                    if (ok) bannerReplyText = ""
+                                                }
+                                            }
+                                        },
+                                        enabled = bannerReplyText.isNotBlank() && !isSendingBannerReply,
+                                        modifier = Modifier
+                                            .defaultMinSize(minHeight = 48.dp)
+                                            .testTag("in_app_banner_send_button")
+                                    ) {
+                                        if (isSendingBannerReply) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp
+                                            )
+                                        } else {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.Send,
+                                                contentDescription = "Send reply",
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(4.dp))
+                                            Text("Send")
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -996,7 +1144,11 @@ private fun PulseGramMainHost(
     }
 
     if (showCreateStatusModal) {
+        val suggestedStatusTags = remember(posts, statuses) {
+            HashtagDiscovery.suggestedComposerTags(posts = posts, statuses = statuses)
+        }
         CreateStatusModal(
+            suggestedTags = suggestedStatusTags,
             onDismiss = { showCreateStatusModal = false },
             onPublish = { textStatus, textContent, gradIdx, fontIdx, imgB64, caption, pollQuestion, pollOptions ->
                 viewModel.createStatus(

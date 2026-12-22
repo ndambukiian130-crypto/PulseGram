@@ -40,6 +40,7 @@ import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.automirrored.filled.Logout
 import androidx.compose.material.icons.filled.Block
 import androidx.compose.material.icons.filled.Bookmark
+import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.DarkMode
 import androidx.compose.material.icons.filled.DeleteForever
@@ -47,6 +48,7 @@ import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Fingerprint
 import androidx.compose.material.icons.filled.GridOn
 import androidx.compose.material.icons.filled.LightMode
+import androidx.compose.material.icons.filled.Lock
 import android.content.Intent
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.MoreVert
@@ -80,6 +82,7 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -88,6 +91,11 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.res.stringResource
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.example.R
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -129,7 +137,10 @@ fun ProfileTabScreen(
     posts: List<FeedPost>,
     savedPosts: List<FeedPost> = emptyList(),
     savedPostIds: Set<String>,
+    savedPostTags: Map<String, List<String>> = emptyMap(),
     onOpenPost: (FeedPost) -> Unit = {},
+    onRemoveBookmark: (FeedPost) -> Unit = {},
+    onUpdateSavedPostTags: (postId: String, tags: List<String>) -> Unit = { _, _ -> },
     followersProfiles: List<PublicProfile>,
     followingProfiles: List<PublicProfile>,
     followingIds: Set<String>,
@@ -178,6 +189,7 @@ fun ProfileTabScreen(
     var showEditSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
+    var showFullSavedSheet by remember { mutableStateOf(false) }
     var activeFollowSheetMode by remember { mutableStateOf<FollowListMode?>(null) }
 
     val displayName = myProfile?.displayName?.ifBlank { privateUser?.displayName }
@@ -539,14 +551,63 @@ fun ProfileTabScreen(
                         selected = selectedGridTab == 0,
                         onClick = { selectedGridTab = 0 },
                         text = { Text("Posts (${myPosts.size})") },
-                        icon = { Icon(Icons.Filled.GridOn, contentDescription = null) }
+                        icon = { Icon(Icons.Filled.GridOn, contentDescription = null) },
+                        modifier = Modifier.testTag("profile_tab_posts")
                     )
                     Tab(
                         selected = selectedGridTab == 1,
                         onClick = { selectedGridTab = 1 },
-                        text = { Text("Saved (${resolvedSavedPosts.size})") },
-                        icon = { Icon(Icons.Filled.Bookmark, contentDescription = null) }
+                        text = { Text("Private (${resolvedSavedPosts.size})") },
+                        icon = { Icon(Icons.Filled.Lock, contentDescription = null) },
+                        modifier = Modifier.testTag("profile_tab_private_collection")
                     )
+                }
+            }
+
+            if (selectedGridTab == 1) {
+                item(key = "profile_private_collection_banner") {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceContainer,
+                        shape = RoundedCornerShape(12.dp),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                            .testTag("profile_private_collection_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = "Private — visible only to you",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            if (resolvedSavedPosts.isNotEmpty()) {
+                                TextButton(
+                                    onClick = { showFullSavedSheet = true },
+                                    modifier = Modifier.testTag("profile_open_saved_tags_button")
+                                ) {
+                                    Text("Filter & Tags")
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -655,6 +716,20 @@ fun ProfileTabScreen(
             }
         )
     }
+
+    if (showFullSavedSheet) {
+        SavedPostsCollectionSheet(
+            savedPosts = resolvedSavedPosts,
+            savedPostTags = savedPostTags,
+            onDismiss = { showFullSavedSheet = false },
+            onOpenPost = { post ->
+                showFullSavedSheet = false
+                onOpenPost(post)
+            },
+            onRemoveBookmark = onRemoveBookmark,
+            onUpdatePostTags = onUpdateSavedPostTags
+        )
+    }
 }
 
 @Composable
@@ -724,6 +799,19 @@ private fun ProfileSettingsScreen(
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     } else {
         true
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var fullScreenPopupAllowed by remember {
+        mutableStateOf(PulseNotificationHelper.canUseFullScreenCallPopup(context))
+    }
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                fullScreenPopupAllowed = PulseNotificationHelper.canUseFullScreenCallPopup(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     if (showNotificationSoundsScreen) {
@@ -1094,6 +1182,54 @@ private fun ProfileSettingsScreen(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Call,
+                            contentDescription = stringResource(R.string.call_popup_settings_title),
+                            tint = if (fullScreenPopupAllowed) PulseEmerald
+                            else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.call_popup_settings_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(
+                                    if (fullScreenPopupAllowed) R.string.call_popup_settings_allowed
+                                    else R.string.call_popup_settings_restricted
+                                ),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        OutlinedButton(
+                            onClick = {
+                                runCatching {
+                                    context.startActivity(
+                                        PulseNotificationHelper.createFullScreenIntentSettingsIntent(context)
+                                    )
+                                }
+                            },
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("call_fullscreen_popup_settings_button")
+                        ) {
+                            Text(if (fullScreenPopupAllowed) "Manage" else "Allow")
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
                             .clickable { showTurnDialog = true }
                             .padding(vertical = 10.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -1114,7 +1250,7 @@ private fun ProfileSettingsScreen(
                             )
                             Text(
                                 text = if (callRelayConfig.isConfigured) "Custom TURN relay configured locally"
-                                else "Using free public Google STUN servers (tap to add TURN)",
+                                else "Google STUN + OpenRelay TURN fallback active (tap for custom TURN)",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )

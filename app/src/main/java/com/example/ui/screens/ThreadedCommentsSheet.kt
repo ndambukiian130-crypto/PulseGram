@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -68,10 +69,13 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.example.data.FeedPost
 import com.example.data.PostComment
 import com.example.data.PublicProfile
@@ -189,10 +193,12 @@ fun ThreadedCommentsSheet(
     onOpenUserProfile: (PublicProfile) -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    val haptics = LocalHapticFeedback.current
     var commentInput by remember { mutableStateOf("") }
     var replyingToComment by remember { mutableStateOf<PostComment?>(null) }
     var sortOrder by remember { mutableStateOf(CommentSortOrder.TOP) }
     val expandedThreadIds = remember(post.id) { mutableStateMapOf<String, Boolean>() }
+    val quickEmojis = remember { listOf("❤️", "🙌", "🔥", "👏", "😍", "😮", "😂", "😢") }
 
     val commentsById = remember(comments) { comments.associateBy { it.id } }
     val threads = remember(comments, sortOrder) { buildCommentThreads(comments, sortOrder) }
@@ -232,6 +238,50 @@ fun ThreadedCommentsSheet(
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            if (post.caption.isNotBlank()) {
+                val authorAvatar = directoryById[post.authorId]?.avatarBase64?.ifBlank { post.authorAvatarBase64 }
+                    ?: post.authorAvatarBase64
+                Surface(
+                    color = MaterialTheme.colorScheme.surfaceContainerLow,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 8.dp)
+                        .testTag("comment_sheet_caption_preview")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PulseAvatar(
+                            name = post.authorName.ifBlank { post.authorHandle },
+                            colorSeed = post.authorId,
+                            avatarBase64 = authorAvatar,
+                            size = 28.dp
+                        )
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "@${post.authorHandle}",
+                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = post.caption,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
                 }
             }
 
@@ -446,10 +496,42 @@ fun ThreadedCommentsSheet(
                 }
             }
 
+            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.18f))
+
+            LazyRow(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("comment_quick_emoji_bar"),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                contentPadding = PaddingValues(vertical = 2.dp)
+            ) {
+                items(quickEmojis, key = { it }) { emoji ->
+                    Box(
+                        contentAlignment = Alignment.Center,
+                        modifier = Modifier
+                            .minimumInteractiveComponentSize()
+                            .clip(CircleShape)
+                            .clickable {
+                                haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (commentInput.length + emoji.length <= 500) {
+                                    commentInput += emoji
+                                }
+                            }
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                            .testTag("comment_quick_emoji_$emoji")
+                    ) {
+                        Text(
+                            text = emoji,
+                            fontSize = 22.sp
+                        )
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(top = 4.dp),
+                    .padding(top = 2.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 OutlinedTextField(

@@ -6,11 +6,14 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -20,6 +23,9 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -36,6 +42,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -43,8 +50,10 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Call
 import androidx.compose.material.icons.filled.CallEnd
 import androidx.compose.material.icons.filled.Cameraswitch
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Hearing
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.MicOff
@@ -64,18 +73,27 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.customActions
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -83,6 +101,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
+import com.example.R
 import com.example.data.CallSession
 import com.example.data.WebRtcCallManager
 import com.example.data.WebRtcIcePhase
@@ -91,6 +110,7 @@ import com.example.ui.theme.PulseCoral
 import com.example.ui.theme.PulseEmerald
 import com.example.ui.theme.PulseViolet
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import org.webrtc.RendererCommon
 import org.webrtc.SurfaceViewRenderer
 import java.util.Locale
@@ -186,7 +206,7 @@ fun CallOverlayScreen(
         isDeclined -> "Call declined"
         isEnded -> "Call ended"
         isMissed -> "No answer"
-        isFailed -> "Connection Blocked (NAT / TURN Needed)"
+        isFailed -> "Connection Failed (Network / NAT)"
         isConnected -> "Connected • $formattedDuration"
         isIncomingRinging -> if (isVideo) "Incoming Video Call" else "Incoming Voice Call"
         call.status == "ringing" -> "Ringing..."
@@ -548,7 +568,7 @@ fun CallOverlayScreen(
 
                     val resolvedDiagnosticText = when {
                         diagnosticNote.isNotBlank() -> diagnosticNote
-                        isFailed -> "WebRTC ICE/NAT traversal failed. Add a TURN relay in Profile → Call Settings."
+                        isFailed -> "WebRTC media negotiation timed out. Check network connectivity or set a custom TURN relay in Profile → Call Relay."
                         else -> ""
                     }
                     AnimatedVisibility(visible = showDiagnostics || isFailed) {
@@ -675,82 +695,14 @@ fun CallOverlayScreen(
 
             // Bottom Action Bar
             if (isIncomingRinging) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(bottom = 26.dp),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Surface(
-                            shape = CircleShape,
-                            color = PulseCoral,
-                            shadowElevation = 6.dp,
-                            modifier = Modifier.size(72.dp)
-                        ) {
-                            IconButton(
-                                onClick = onDeclineOrEnd,
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .testTag("call_decline_button")
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Filled.CallEnd,
-                                    contentDescription = "Decline call",
-                                    tint = Color.White,
-                                    modifier = Modifier.size(32.dp)
-                                )
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(10.dp))
-                        Text(
-                            text = "Decline",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
-
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        Box(contentAlignment = Alignment.Center, modifier = Modifier.size(92.dp)) {
-                            Box(
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .scale(answerHaloScale)
-                                    .clip(CircleShape)
-                                    .background(PulseEmerald.copy(alpha = answerHaloAlpha))
-                            )
-                            Surface(
-                                shape = CircleShape,
-                                color = PulseEmerald,
-                                shadowElevation = 6.dp,
-                                modifier = Modifier
-                                    .size(72.dp)
-                                    .scale(avatarBreathScale)
-                            ) {
-                                IconButton(
-                                    onClick = ::triggerAnswerWithPermissions,
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .testTag("call_accept_button")
-                                ) {
-                                    Icon(
-                                        imageVector = if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
-                                        contentDescription = "Accept call",
-                                        tint = Color.White,
-                                        modifier = Modifier.size(32.dp)
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(modifier = Modifier.height(6.dp))
-                        Text(
-                            text = "Answer",
-                            color = Color.White,
-                            style = MaterialTheme.typography.labelLarge
-                        )
-                    }
-                }
+                IncomingCallSlideDock(
+                    isVideo = isVideo,
+                    answerHaloScale = answerHaloScale,
+                    answerHaloAlpha = answerHaloAlpha,
+                    avatarBreathScale = avatarBreathScale,
+                    onSlideToAnswer = ::triggerAnswerWithPermissions,
+                    onSlideUpToDecline = onDeclineOrEnd
+                )
             } else {
                 AnimatedVisibility(
                     visible = controlsVisible || !isVideo || !hasRemoteVideo,
@@ -895,5 +847,373 @@ private fun CallControlButton(
             color = if (isActive) Color.White else Color.White.copy(alpha = 0.78f),
             maxLines = 1
         )
+    }
+}
+
+@Composable
+private fun IncomingCallSlideDock(
+    isVideo: Boolean,
+    answerHaloScale: Float,
+    answerHaloAlpha: Float,
+    avatarBreathScale: Float,
+    onSlideToAnswer: () -> Unit,
+    onSlideUpToDecline: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    val haptic = LocalHapticFeedback.current
+    val density = LocalDensity.current
+
+    val chevronTransition = rememberInfiniteTransition(label = "incoming_slide_chevrons")
+    val shimmerPhase by chevronTransition.animateFloat(
+        initialValue = 0f,
+        targetValue = 3f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(1350, easing = LinearEasing),
+            repeatMode = RepeatMode.Restart
+        ),
+        label = "chevron_shimmer"
+    )
+
+    val slideToAnswerLabel = stringResource(R.string.call_slide_to_answer)
+    val slideUpToDeclineLabel = stringResource(R.string.call_slide_up_to_decline)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(bottom = 18.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        // 1. Vertical Slide-Up-to-Decline capsule
+        val declineTrackHeight = 114.dp
+        val declineThumbSize = 56.dp
+        val declinePadding = 6.dp
+        val maxUpTravelPx = with(density) { (declineTrackHeight - declineThumbSize - declinePadding * 2).toPx() }
+        val declineOffsetY = remember { Animatable(0f) }
+        var declineTriggered by remember { mutableStateOf(false) }
+        var declineThresholdHapticSent by remember { mutableStateOf(false) }
+
+        val declineProgress = (-declineOffsetY.value / maxUpTravelPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+
+        Surface(
+            shape = RoundedCornerShape(36.dp),
+            color = Color(0xFF1F1218).copy(alpha = 0.84f),
+            border = BorderStroke(
+                width = 1.2.dp,
+                color = PulseCoral.copy(alpha = 0.42f + 0.45f * declineProgress)
+            ),
+            shadowElevation = 8.dp,
+            modifier = Modifier
+                .width(176.dp)
+                .height(declineTrackHeight)
+                .testTag("call_decline_slider")
+                .semantics(mergeDescendants = true) {
+                    contentDescription = slideUpToDeclineLabel
+                    customActions = listOf(
+                        CustomAccessibilityAction(slideUpToDeclineLabel) {
+                            onSlideUpToDecline()
+                            true
+                        }
+                    )
+                }
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(declinePadding)
+            ) {
+                // Upward swipe gradient & animated arrows
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clip(RoundedCornerShape(30.dp))
+                        .background(
+                            Brush.verticalGradient(
+                                listOf(
+                                    PulseCoral.copy(alpha = 0.24f * declineProgress),
+                                    Color.Transparent
+                                )
+                            )
+                        )
+                )
+
+                Column(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .padding(top = 6.dp)
+                        .alpha((1f - declineProgress * 1.4f).coerceIn(0.15f, 1f)),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    Text(
+                        text = slideUpToDeclineLabel,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = PulseCoral.copy(alpha = 0.95f),
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                        for (idx in 0..2) {
+                            val dist = kotlin.math.abs(shimmerPhase - (2 - idx))
+                            val arrowAlpha = (1f - dist * 0.45f).coerceIn(0.25f, 1f)
+                            Icon(
+                                imageVector = Icons.Filled.KeyboardArrowUp,
+                                contentDescription = null,
+                                tint = Color.White.copy(alpha = arrowAlpha),
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Draggable Coral Decline Puck at bottom
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .offset { IntOffset(0, declineOffsetY.value.roundToInt()) }
+                        .size(declineThumbSize)
+                        .clip(CircleShape)
+                        .background(PulseCoral)
+                        .pointerInput(maxUpTravelPx) {
+                            detectTapGestures(
+                                onTap = {
+                                    if (declineTriggered) return@detectTapGestures
+                                    haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    scope.launch {
+                                        declineOffsetY.animateTo(-18f, tween(110))
+                                        declineOffsetY.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 450f))
+                                    }
+                                }
+                            )
+                        }
+                        .pointerInput(maxUpTravelPx) {
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    declineThresholdHapticSent = false
+                                    haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                },
+                                onVerticalDrag = { change, dragAmount ->
+                                    if (declineTriggered) return@detectVerticalDragGestures
+                                    change.consume()
+                                    val next = (declineOffsetY.value + dragAmount).coerceIn(-maxUpTravelPx, 0f)
+                                    scope.launch { declineOffsetY.snapTo(next) }
+                                    val p = (-next / maxUpTravelPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    if (p >= 0.72f && !declineThresholdHapticSent) {
+                                        declineThresholdHapticSent = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    }
+                                },
+                                onDragEnd = {
+                                    if (declineTriggered) return@detectVerticalDragGestures
+                                    val p = (-declineOffsetY.value / maxUpTravelPx.coerceAtLeast(1f)).coerceIn(0f, 1f)
+                                    if (p >= 0.72f) {
+                                        declineTriggered = true
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        scope.launch {
+                                            declineOffsetY.animateTo(-maxUpTravelPx, tween(110))
+                                            onSlideUpToDecline()
+                                        }
+                                    } else {
+                                        scope.launch {
+                                            declineOffsetY.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = 420f))
+                                        }
+                                    }
+                                },
+                                onDragCancel = {
+                                    if (!declineTriggered) {
+                                        scope.launch {
+                                            declineOffsetY.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = 420f))
+                                        }
+                                    }
+                                }
+                            )
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.CallEnd,
+                        contentDescription = null,
+                        tint = Color.White,
+                        modifier = Modifier.size(26.dp)
+                    )
+                }
+            }
+        }
+
+        // 2. Horizontal Slide-to-Answer bar
+        val answerTrackHeight = 72.dp
+        val answerThumbSize = 60.dp
+        val answerPadding = 6.dp
+        val answerOffsetX = remember { Animatable(0f) }
+        var answerTriggered by remember { mutableStateOf(false) }
+        var answerThresholdHapticSent by remember { mutableStateOf(false) }
+
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 360.dp)
+                .height(answerTrackHeight)
+                .testTag("call_accept_slider")
+                .semantics(mergeDescendants = true) {
+                    contentDescription = slideToAnswerLabel
+                    customActions = listOf(
+                        CustomAccessibilityAction(slideToAnswerLabel) {
+                            onSlideToAnswer()
+                            true
+                        }
+                    )
+                }
+        ) {
+            val maxRightTravelPx = with(density) { (maxWidth - answerThumbSize - answerPadding * 2).toPx() }.coerceAtLeast(1f)
+            val answerProgress = (answerOffsetX.value / maxRightTravelPx).coerceIn(0f, 1f)
+
+            Surface(
+                shape = RoundedCornerShape(36.dp),
+                color = Color(0xFF0B1F1B).copy(alpha = 0.88f),
+                border = BorderStroke(
+                    width = 1.2.dp,
+                    color = PulseEmerald.copy(alpha = 0.45f + 0.45f * answerProgress)
+                ),
+                shadowElevation = 10.dp,
+                modifier = Modifier.fillMaxSize()
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(answerPadding)
+                ) {
+                    // Progressive emerald fill behind puck
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .clip(RoundedCornerShape(30.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(
+                                        PulseEmerald.copy(alpha = 0.14f + 0.35f * answerProgress),
+                                        Color.Transparent
+                                    )
+                                )
+                            )
+                    )
+
+                    // Center label + animated chevrons guiding right
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.Center)
+                            .padding(start = 42.dp)
+                            .alpha((1f - answerProgress * 1.5f).coerceIn(0.1f, 1f)),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = slideToAnswerLabel,
+                            color = Color.White,
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1
+                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            for (idx in 0..2) {
+                                val dist = kotlin.math.abs(shimmerPhase - idx)
+                                val arrowAlpha = (1f - dist * 0.45f).coerceIn(0.25f, 1f)
+                                Icon(
+                                    imageVector = Icons.Filled.ChevronRight,
+                                    contentDescription = null,
+                                    tint = PulseEmerald.copy(alpha = arrowAlpha),
+                                    modifier = Modifier.size(18.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    // Draggable Emerald Answer Puck on left
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .offset { IntOffset(answerOffsetX.value.roundToInt(), 0) }
+                            .size(answerThumbSize)
+                            .pointerInput(maxRightTravelPx) {
+                                detectTapGestures(
+                                    onTap = {
+                                        if (answerTriggered) return@detectTapGestures
+                                        haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        scope.launch {
+                                            answerOffsetX.animateTo(22f, tween(110))
+                                            answerOffsetX.animateTo(0f, spring(dampingRatio = 0.6f, stiffness = 450f))
+                                        }
+                                    }
+                                )
+                            }
+                            .pointerInput(maxRightTravelPx) {
+                                detectHorizontalDragGestures(
+                                    onDragStart = {
+                                        answerThresholdHapticSent = false
+                                        haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                    },
+                                    onHorizontalDrag = { change, dragAmount ->
+                                        if (answerTriggered) return@detectHorizontalDragGestures
+                                        change.consume()
+                                        val next = (answerOffsetX.value + dragAmount).coerceIn(0f, maxRightTravelPx)
+                                        scope.launch { answerOffsetX.snapTo(next) }
+                                        val p = (next / maxRightTravelPx).coerceIn(0f, 1f)
+                                        if (p >= 0.74f && !answerThresholdHapticSent) {
+                                            answerThresholdHapticSent = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        }
+                                    },
+                                    onDragEnd = {
+                                        if (answerTriggered) return@detectHorizontalDragGestures
+                                        val p = (answerOffsetX.value / maxRightTravelPx).coerceIn(0f, 1f)
+                                        if (p >= 0.74f) {
+                                            answerTriggered = true
+                                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            scope.launch {
+                                                answerOffsetX.animateTo(maxRightTravelPx, tween(110))
+                                                onSlideToAnswer()
+                                            }
+                                        } else {
+                                            scope.launch {
+                                                answerOffsetX.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = 420f))
+                                            }
+                                        }
+                                    },
+                                    onDragCancel = {
+                                        if (!answerTriggered) {
+                                            scope.launch {
+                                                answerOffsetX.animateTo(0f, spring(dampingRatio = 0.7f, stiffness = 420f))
+                                            }
+                                        }
+                                    }
+                                )
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(answerThumbSize)
+                                .scale(if (answerProgress == 0f) answerHaloScale else 1f)
+                                .clip(CircleShape)
+                                .background(PulseEmerald.copy(alpha = if (answerProgress == 0f) answerHaloAlpha else 0f))
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(answerThumbSize)
+                                .scale(if (answerProgress == 0f) avatarBreathScale else 1f)
+                                .clip(CircleShape)
+                                .background(PulseEmerald),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = if (isVideo) Icons.Filled.Videocam else Icons.Filled.Call,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }

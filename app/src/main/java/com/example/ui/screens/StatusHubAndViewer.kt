@@ -94,6 +94,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -120,6 +121,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.data.HashtagDiscovery
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.PublicProfile
@@ -127,7 +129,11 @@ import com.example.data.StatusStory
 import com.example.ui.components.GhostToggleChip
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
+import com.example.ui.components.QuickHashtagSuggestionRow
 import com.example.ui.components.StoryRingState
+import com.example.ui.components.TopicCountMode
+import com.example.ui.components.TrendingTopicBar
+import com.example.ui.components.buildHashtagAnnotatedString
 import com.example.ui.components.formatRelativeTimestamp
 import com.example.ui.components.gradientForIndex
 import com.example.ui.theme.PlusJakartaSansFamily
@@ -149,11 +155,21 @@ fun StatusTabScreen(
     onOpenAuthorStatuses: (String) -> Unit
 ) {
     val directoryById = remember(directory) { directory.associateBy { it.userId } }
+    var selectedHashtag by rememberSaveable { mutableStateOf<String?>(null) }
+    var hashtagQuery by rememberSaveable { mutableStateOf("") }
+    val trendingTopics = remember(statuses) {
+        HashtagDiscovery.computeTrendingTopics(statuses = statuses)
+    }
+    val hasActiveFilter = !selectedHashtag.isNullOrBlank() || hashtagQuery.isNotBlank()
+    val filteredStatuses = remember(statuses, selectedHashtag, hashtagQuery) {
+        if (!hasActiveFilter) statuses
+        else statuses.filter { HashtagDiscovery.matchesStoryFilter(it, selectedHashtag, hashtagQuery) }
+    }
     val myStatuses = remember(statuses, currentUserId) {
         statuses.filter { it.authorId == currentUserId }
     }
-    val peerGroups = remember(statuses, currentUserId) {
-        statuses.filter { it.authorId != currentUserId }.groupBy { it.authorId }
+    val peerGroups = remember(filteredStatuses, currentUserId) {
+        filteredStatuses.filter { it.authorId != currentUserId }.groupBy { it.authorId }
     }
     val recentGroups = peerGroups.filterValues { list -> list.any { currentUserId !in it.viewerIds } }
     val viewedGroups = peerGroups.filterValues { list -> list.all { currentUserId in it.viewerIds } }
@@ -311,26 +327,81 @@ fun StatusTabScreen(
                 }
             }
 
+            item(key = "trending_topics") {
+                TrendingTopicBar(
+                    topics = trendingTopics,
+                    selectedHashtag = selectedHashtag,
+                    searchQuery = hashtagQuery,
+                    totalItemCount = statuses.size,
+                    filteredItemCount = filteredStatuses.size,
+                    countMode = TopicCountMode.STORIES_ONLY,
+                    testTagPrefix = "status",
+                    onSelectHashtag = { tag ->
+                        selectedHashtag = if (selectedHashtag == tag) null else tag
+                    },
+                    onSearchQueryChange = { hashtagQuery = it },
+                    onClearAll = {
+                        selectedHashtag = null
+                        hashtagQuery = ""
+                    }
+                )
+            }
+
             if (peerGroups.isEmpty()) {
                 item(key = "empty_peer_statuses") {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(32.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Text(
-                            text = "No recent updates from others",
-                            style = MaterialTheme.typography.titleMedium,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        Spacer(modifier = Modifier.height(4.dp))
-                        Text(
-                            text = "Live 24-hour statuses shared by registered users will appear here.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
+                    if (hasActiveFilter) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(32.dp)
+                                .testTag("status_empty_filtered_state"),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "No peer stories match this filter",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(6.dp))
+                            Text(
+                                text = selectedHashtag?.let { "Try clearing #$it or switching trending topics." }
+                                    ?: "Try adjusting your #hashtag search.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                            Spacer(modifier = Modifier.height(14.dp))
+                            Button(
+                                onClick = {
+                                    selectedHashtag = null
+                                    hashtagQuery = ""
+                                },
+                                modifier = Modifier.testTag("status_reset_filter_button")
+                            ) {
+                                Text("Show all stories")
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(32.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Text(
+                                text = "No recent updates from others",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onBackground
+                            )
+                            Spacer(modifier = Modifier.height(4.dp))
+                            Text(
+                                text = "Live 24-hour statuses shared by registered users will appear here.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                textAlign = TextAlign.Center
+                            )
+                        }
                     }
                 }
             }
@@ -502,6 +573,9 @@ private fun StatusAuthorRow(
                 color = MaterialTheme.colorScheme.onBackground
             )
             val hasPollStory = statuses.any { it.hasPoll }
+            val storyTags = remember(statuses) {
+                statuses.flatMap { HashtagDiscovery.hashtagsForStory(it) }.distinct().take(2)
+            }
             Text(
                 text = buildString {
                     append(formatRelativeTimestamp(latest.createdAt))
@@ -509,9 +583,16 @@ private fun StatusAuthorRow(
                     append(statuses.size)
                     append(if (statuses.size == 1) " update" else " updates")
                     if (hasPollStory) append(" • Poll")
+                    if (storyTags.isNotEmpty()) {
+                        append(" • ")
+                        append(storyTags.joinToString(" ") { "#$it" })
+                    }
                 },
                 style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
+                color = if (storyTags.isNotEmpty()) MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
+                else MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
     }
@@ -519,6 +600,7 @@ private fun StatusAuthorRow(
 
 @Composable
 fun CreateStatusModal(
+    suggestedTags: List<String> = HashtagDiscovery.STARTER_TAGS,
     onDismiss: () -> Unit,
     onPublish: (
         textStatus: Boolean,
@@ -821,6 +903,22 @@ fun CreateStatusModal(
                     )
                     Spacer(modifier = Modifier.height(10.dp))
                 }
+
+                QuickHashtagSuggestionRow(
+                    suggestedTags = suggestedTags,
+                    currentText = if (isTextMode) textContent else photoCaption,
+                    darkSurface = true,
+                    testTagPrefix = "create_status",
+                    onTagTap = { tag ->
+                        if (isTextMode) {
+                            val next = HashtagDiscovery.appendHashtagToText(textContent, tag)
+                            if (next.length <= 280) textContent = next
+                        } else {
+                            photoCaption = HashtagDiscovery.appendHashtagToText(photoCaption, tag)
+                        }
+                    },
+                    modifier = Modifier.padding(bottom = 10.dp)
+                )
 
                 Row(
                     modifier = Modifier
@@ -1245,7 +1343,11 @@ fun FullScreenStatusViewer(
                             ) {
                                 if (story.textContent.isNotBlank()) {
                                     Text(
-                                        text = story.textContent,
+                                        text = buildHashtagAnnotatedString(
+                                            text = story.textContent,
+                                            baseColor = Color.White,
+                                            hashtagColor = Color(0xFF80F5FF)
+                                        ),
                                         color = Color.White,
                                         fontFamily = family,
                                         fontStyle = if (story.fontStyleIndex == 2L) FontStyle.Italic else FontStyle.Normal,
@@ -1423,7 +1525,11 @@ fun FullScreenStatusViewer(
                 ) { cap ->
                     if (cap.isNotBlank()) {
                         Text(
-                            text = cap,
+                            text = buildHashtagAnnotatedString(
+                                text = cap,
+                                baseColor = Color.White,
+                                hashtagColor = Color(0xFF80F5FF)
+                            ),
                             color = Color.White,
                             style = MaterialTheme.typography.bodyLarge,
                             textAlign = TextAlign.Center,
