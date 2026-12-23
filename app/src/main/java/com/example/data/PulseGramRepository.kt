@@ -3,6 +3,7 @@ package com.example.data
 import android.content.Context
 import com.example.R
 import com.google.firebase.Firebase
+import com.google.firebase.Timestamp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.auth.auth
 import com.google.firebase.firestore.DocumentSnapshot
@@ -10,6 +11,7 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.FirebaseFirestoreException
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.QuerySnapshot
 import com.google.firebase.firestore.snapshots
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.flow.Flow
@@ -98,6 +100,43 @@ class PulseGramRepository(
         )
     }
 
+    fun observeProfilesByIds(profileIds: Set<String>): Flow<Map<String, PublicProfile>> = flow {
+        requireUserId()
+        val cleanIds = profileIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(60)
+        if (cleanIds.isEmpty()) {
+            emit(emptyMap())
+            return@flow
+        }
+        val flows = cleanIds.map { targetId ->
+            db.collection("public_profiles").document(targetId)
+                .snapshots()
+                .map { snap ->
+                    val profile = if (snap.exists()) {
+                        snap.toObject(
+                            PublicProfile::class.java,
+                            DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                        )?.let { parsed ->
+                            if (parsed.userId.isBlank()) parsed.copy(userId = targetId) else parsed
+                        }
+                    } else null
+                    targetId to profile
+                }
+                .catch { e ->
+                    android.util.Log.w("PulseGramRepo", "Live profile error for $targetId: ${e.localizedMessage}")
+                    emit(targetId to null)
+                }
+        }
+        emitAll(
+            combine(flows) { pairs ->
+                buildMap {
+                    pairs.forEach { (id, profile) ->
+                        if (profile != null) put(id, profile)
+                    }
+                }
+            }
+        )
+    }
+
     suspend fun fetchProfilesByIds(profileIds: Set<String>): Map<String, PublicProfile> {
         val uid = requireUserId()
         val cleanIds = profileIds.map { it.trim() }.filter { it.isNotEmpty() }.distinct().take(120)
@@ -111,7 +150,7 @@ class PulseGramRepository(
                         PublicProfile::class.java,
                         DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
                     )?.let { profile ->
-                        resolved[targetId] = profile
+                        resolved[targetId] = if (profile.userId.isBlank()) profile.copy(userId = targetId) else profile
                     }
                 }
             } catch (e: CancellationException) {
@@ -337,6 +376,28 @@ class PulseGramRepository(
             .sortedByDescending { it.createdAt?.toDate()?.time ?: 0L }
     }
 
+    private fun parseFeedPosts(snap: QuerySnapshot): List<FeedPost> =
+        snap.documents.mapNotNull { doc ->
+            runCatching {
+                val parsed = doc.toObject(
+                    FeedPost::class.java,
+                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                ) ?: return@mapNotNull null
+                val resolvedId = parsed.id.ifBlank { doc.id }
+                val resolvedAuthorId = parsed.authorId.ifBlank { doc.getString("authorId").orEmpty() }
+                val resolvedVisibility = parsed.visibility.ifBlank {
+                    doc.getString("visibility").orEmpty().ifBlank { PostVisibility.FRIENDS.wireValue }
+                }
+                parsed.copy(
+                    id = resolvedId,
+                    authorId = resolvedAuthorId,
+                    visibility = resolvedVisibility
+                )
+            }.onFailure { err ->
+                android.util.Log.w("PulseGramRepo", "Skipping unreadable post doc ${doc.id}: ${err.localizedMessage}")
+            }.getOrNull()
+        }.sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+
     fun observeLatestPostsPage(
         userId: String,
         pageSize: Long = POST_PAGE_SIZE
@@ -350,10 +411,7 @@ class PulseGramRepository(
             .limit(safeLimit)
             .snapshots()
             .map { snap ->
-                val items = snap.toObjects(
-                    FeedPost::class.java,
-                    DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                val items = parseFeedPosts(snap)
                 CursorPage(
                     items = items,
                     lastCursor = snap.documents.lastOrNull(),
@@ -370,10 +428,7 @@ class PulseGramRepository(
                 .limit(safeLimit)
                 .snapshots()
                 .map { snap ->
-                    val items = snap.toObjects(
-                        FeedPost::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+                    val items = parseFeedPosts(snap)
                     CursorPage(
                         items = items,
                         lastCursor = snap.documents.lastOrNull(),
@@ -405,12 +460,7 @@ class PulseGramRepository(
                 .whereEqualTo("authorId", uid)
                 .limit(80)
                 .snapshots()
-                .map { snap ->
-                    snap.toObjects(
-                        FeedPost::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
-                }
+                .map { snap -> parseFeedPosts(snap) }
                 .logFirestoreErrors(uid, OperationType.LIST, path)
         )
     }
@@ -421,24 +471,27 @@ class PulseGramRepository(
     ): Flow<List<FeedPost>> = flow {
         val uid = requireUserId()
         check(uid == userId)
-        val targets = followedIds.map { it.trim() }.filter { it.isNotEmpty() && it != uid }.distinct().take(40)
+        val targets = followedIds.map { it.trim() }.filter { it.isNotEmpty() && it != uid }.distinct().take(30)
         if (targets.isEmpty()) {
             emit(emptyList())
             return@flow
         }
-        val flows = targets.map { authorId ->
-            db.collection("posts")
-                .whereEqualTo("authorId", authorId)
-                .whereEqualTo("visibility", PostVisibility.FRIENDS.wireValue)
-                .limit(40)
-                .snapshots()
-                .map { snap ->
-                    snap.toObjects(
-                        FeedPost::class.java,
-                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-                    )
-                }
-                .catch { emit(emptyList()) }
+        val flows = targets.flatMap { authorId ->
+            listOf(
+                PostVisibility.FRIENDS.wireValue,
+                PostVisibility.FRIENDS_OF_FRIENDS.wireValue
+            ).map { vis ->
+                db.collection("posts")
+                    .whereEqualTo("authorId", authorId)
+                    .whereEqualTo("visibility", vis)
+                    .limit(30)
+                    .snapshots()
+                    .map { snap -> parseFeedPosts(snap) }
+                    .catch { err ->
+                        android.util.Log.w("PulseGramRepo", "Skipping friend posts ($authorId/$vis): ${err.localizedMessage}")
+                        emit(emptyList())
+                    }
+            }
         }
         emitAll(
             combine(flows) { lists ->
@@ -449,6 +502,64 @@ class PulseGramRepository(
                     .toList()
             }
         )
+    }
+
+    fun observeFriendsOfFriendsPosts(userId: String): Flow<List<FeedPost>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "posts"
+        emitAll(
+            db.collection("posts")
+                .whereEqualTo("visibility", PostVisibility.FRIENDS_OF_FRIENDS.wireValue)
+                .whereArrayContains("fofAudienceUids", uid)
+                .limit(60)
+                .snapshots()
+                .map { snap -> parseFeedPosts(snap) }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
+    private suspend fun computeFriendsOfFriendsAudience(authorUid: String): List<String> {
+        val audience = linkedSetOf<String>()
+        try {
+            val directSnap = db.collection("public_profiles").document(authorUid)
+                .collection("followers")
+                .whereEqualTo("targetUid", authorUid)
+                .limit(40)
+                .get()
+                .await()
+            val directFollowers = directSnap.documents
+                .map { it.id.trim() }
+                .filter { it.isNotEmpty() && it != authorUid }
+            audience.addAll(directFollowers)
+
+            for (friendUid in directFollowers.take(25)) {
+                if (audience.size >= 180) break
+                try {
+                    val secondDegreeSnap = db.collection("public_profiles").document(friendUid)
+                        .collection("followers")
+                        .whereEqualTo("targetUid", friendUid)
+                        .limit(25)
+                        .get()
+                        .await()
+                    secondDegreeSnap.documents.forEach { doc ->
+                        val secondUid = doc.id.trim()
+                        if (secondUid.isNotEmpty() && secondUid != authorUid && audience.size < 180) {
+                            audience.add(secondUid)
+                        }
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("PulseGramRepo", "Skipping FoF hop for $friendUid: ${e.localizedMessage}")
+                }
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            android.util.Log.w("PulseGramRepo", "Could not compute FoF audience for $authorUid: ${e.localizedMessage}")
+        }
+        return audience.toList()
     }
 
     suspend fun fetchOlderPostsPage(
@@ -474,10 +585,7 @@ class PulseGramRepository(
                 .limit(safeLimit)
                 .get()
                 .await()
-            val items = snap.toObjects(
-                FeedPost::class.java,
-                DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
-            ).sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+            val items = parseFeedPosts(snap)
             Result.success(
                 CursorPage(
                     items = items,
@@ -2158,40 +2266,69 @@ class PulseGramRepository(
         location: String,
         imageBase64: String?,
         visibility: PostVisibility = PostVisibility.FRIENDS
-    ): Result<Unit> {
+    ): Result<FeedPost> {
         var docPath = "posts"
         return try {
             val uid = requireUserId()
             val cleanImage = imageBase64?.takeIf { it.isNotBlank() }
                 ?: throw IllegalArgumentException("Please select a photo from your gallery")
             val safeAvatar = profile.avatarBase64.takeIf { it.length <= MediaBudget.MAX_AVATAR_BASE64_CHARS }.orEmpty()
+            val cleanCaption = caption.trim().take(1000)
+            val cleanLocation = location.trim().take(100)
+            val cleanAuthorName = profile.displayName.ifBlank { "Pulse User" }.take(80)
+            val cleanAuthorHandle = profile.username.ifBlank { "pulse_user" }.take(40)
             MediaBudget.assertWithinDocumentSafetyLimit(
                 label = "Post image",
                 mediaFields = listOf(safeAvatar, cleanImage),
-                textFields = listOf(caption.trim().take(1000), location.trim().take(100))
+                textFields = listOf(cleanCaption, cleanLocation)
             )
             val postId = newDocId("post")
             val postRef = db.collection("posts").document(postId)
             docPath = postRef.path
 
+            val fofAudience = if (visibility == PostVisibility.FRIENDS_OF_FRIENDS) {
+                computeFriendsOfFriendsAudience(uid)
+            } else emptyList()
+
             val payload = mapOf(
                 "authorId" to uid,
-                "authorName" to profile.displayName.ifBlank { "Pulse User" }.take(80),
-                "authorHandle" to profile.username.ifBlank { "pulse_user" }.take(40),
+                "authorName" to cleanAuthorName,
+                "authorHandle" to cleanAuthorHandle,
                 "authorAvatarBase64" to safeAvatar,
                 "imageBase64" to cleanImage,
-                "caption" to caption.trim().take(1000),
-                "location" to location.trim().take(100),
+                "caption" to cleanCaption,
+                "location" to cleanLocation,
                 "likedByUids" to emptyList<String>(),
                 "likesCount" to 0L,
                 "commentsCount" to 0L,
                 "visibility" to visibility.wireValue,
+                "fofAudienceUids" to fofAudience,
                 "discoverable" to (visibility == PostVisibility.PUBLIC),
                 "createdAt" to FieldValue.serverTimestamp(),
                 "updatedAt" to FieldValue.serverTimestamp()
             )
             postRef.set(payload).await()
-            Result.success(Unit)
+            val nowTs = Timestamp.now()
+            Result.success(
+                FeedPost(
+                    id = postId,
+                    authorId = uid,
+                    authorName = cleanAuthorName,
+                    authorHandle = cleanAuthorHandle,
+                    authorAvatarBase64 = safeAvatar,
+                    imageBase64 = cleanImage,
+                    caption = cleanCaption,
+                    location = cleanLocation,
+                    likedByUids = emptyList(),
+                    likesCount = 0L,
+                    commentsCount = 0L,
+                    visibility = visibility.wireValue,
+                    fofAudienceUids = fofAudience,
+                    discoverable = visibility == PostVisibility.PUBLIC,
+                    createdAt = nowTs,
+                    updatedAt = nowTs
+                )
+            )
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
@@ -2206,12 +2343,16 @@ class PulseGramRepository(
     ): Result<Unit> {
         var docPath = "posts/$postId"
         return try {
-            requireUserId()
+            val uid = requireUserId()
             val postRef = db.collection("posts").document(postId)
             docPath = postRef.path
+            val fofAudience = if (visibility == PostVisibility.FRIENDS_OF_FRIENDS) {
+                computeFriendsOfFriendsAudience(uid)
+            } else emptyList()
             postRef.update(
                 mapOf(
                     "visibility" to visibility.wireValue,
+                    "fofAudienceUids" to fofAudience,
                     "discoverable" to (visibility == PostVisibility.PUBLIC),
                     "updatedAt" to FieldValue.serverTimestamp()
                 )

@@ -261,6 +261,7 @@ private fun PulseGramMainHost(
     val myPublicProfile by viewModel.myPublicProfileState.collectAsStateWithLifecycle()
     val directory by viewModel.directoryState.collectAsStateWithLifecycle()
     val followingIds by viewModel.followingIdsState.collectAsStateWithLifecycle()
+    val followerIds by viewModel.followerIdsState.collectAsStateWithLifecycle()
     val followersProfiles by viewModel.followersProfilesState.collectAsStateWithLifecycle()
     val followingProfiles by viewModel.followingProfilesState.collectAsStateWithLifecycle()
     val savedPostIds by viewModel.savedPostIdsState.collectAsStateWithLifecycle()
@@ -839,6 +840,7 @@ private fun PulseGramMainHost(
                                             onLoadMorePosts = { viewModel.loadMorePosts() },
                                             unreadActivityCount = unreadActivityCount,
                                             onOpenNotifications = { showNotificationsScreen = true },
+                                            postsErrorMessage = (postsState as? UiState.Error)?.message,
                                             onRefresh = { viewModel.refreshData() }
                                         )
 
@@ -898,6 +900,7 @@ private fun PulseGramMainHost(
                                             followersProfiles = followersProfiles,
                                             followingProfiles = followingProfiles,
                                             followingIds = followingIds,
+                                            followerIds = followerIds,
                                             blockedUsers = blockedUsers,
                                             callRelayConfig = callRelayConfig,
                                             currentUserId = currentUserId,
@@ -926,6 +929,7 @@ private fun PulseGramMainHost(
                                             },
                                             onShowMessage = { viewModel.emitToast(it) },
                                             onToggleFollow = { viewModel.toggleFollow(it) },
+                                            onOpenUserProfile = { peer -> inspectedUserProfile = peer },
                                             onMessageUser = { peer ->
                                                 currentTab = PulseTab.CHATS
                                                 viewModel.startDirectChat(peer) {}
@@ -1273,6 +1277,10 @@ private fun PulseGramMainHost(
         )
     }
 
+    LaunchedEffect(inspectedUserProfile?.userId) {
+        viewModel.setInspectedProfileId(inspectedUserProfile?.userId)
+    }
+
     inspectedUserProfile?.let { target ->
         val freshTarget = directory.firstOrNull { it.userId == target.userId } ?: target
         val targetPosts = remember(posts, freshTarget.userId) {
@@ -1282,6 +1290,7 @@ private fun PulseGramMainHost(
             user = freshTarget,
             posts = targetPosts,
             isFollowing = freshTarget.userId in followingIds,
+            followsYou = freshTarget.userId in followerIds,
             isSelf = freshTarget.userId == currentUserId,
             ghostModeEnabled = ghostModeEnabled,
             onDismiss = { inspectedUserProfile = null },

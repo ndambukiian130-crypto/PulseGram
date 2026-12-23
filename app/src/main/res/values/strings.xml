@@ -74,10 +74,14 @@
     <string name="privacy_search_empty">No user found for @%1$s</string>
     <string name="privacy_share_username">Share My @Username</string>
     <string name="privacy_following_section">FOLLOWING (%1$d)</string>
-    <string name="privacy_status_followers_note">Visible only to your followers</string>
+    <string name="privacy_status_followers_note">Visible only to mutual friends</string>
     <string name="privacy_no_contacts_chat">Follow someone by their exact @username in Explore or search it above to start a chat.</string>
     <string name="post_visibility_label">Who can see this post</string>
     <string name="post_visibility_friends">Friends</string>
+    <string name="post_visibility_friends_of_friends">Friends of Friends</string>
+    <string name="post_visibility_fof_short">Friends+</string>
     <string name="post_visibility_public">Public</string>
     <string name="post_visibility_only_me">Only Me</string>
+    <string name="feed_load_error_title">Could not load posts</string>
+    <string name="feed_retry_button">Retry</string>
 </resources>

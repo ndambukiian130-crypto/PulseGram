@@ -18,6 +18,8 @@ import com.example.ui.UsernameSearchState
 import com.example.ui.screens.CreatePostSheet
 import com.example.ui.screens.ExploreTabScreen
 import com.example.ui.screens.FeedPostCard
+import com.example.ui.screens.FeedTabScreen
+import com.example.ui.screens.ProfileTabScreen
 import com.example.ui.theme.PulseGramTheme
 import org.junit.Assert.assertEquals
 import org.junit.Rule
@@ -27,7 +29,7 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 
 @RunWith(RobolectricTestRunner::class)
-@Config(sdk = [34])
+@Config(sdk = [36], qualifiers = "w411dp-h915dp")
 class PrivacyAndVisibilityTest {
 
     @get:Rule
@@ -41,6 +43,7 @@ class PrivacyAndVisibilityTest {
         assertEquals(PostVisibility.FRIENDS, PostVisibility.fromWire(""))
         assertEquals(PostVisibility.FRIENDS, PostVisibility.fromWire("unknown"))
         assertEquals(PostVisibility.FRIENDS, PostVisibility.fromWire("friends"))
+        assertEquals(PostVisibility.FRIENDS_OF_FRIENDS, PostVisibility.fromWire("friends_of_friends"))
         assertEquals(PostVisibility.PUBLIC, PostVisibility.fromWire("public"))
         assertEquals(PostVisibility.ONLY_ME, PostVisibility.fromWire("only_me"))
     }
@@ -60,14 +63,15 @@ class PrivacyAndVisibilityTest {
             }
         }
 
-        // Default visibility is Friends; switch to Only Me and publish
+        // All 4 visibility options are displayed; select Friends of Friends and publish
+        composeRule.onNodeWithTag("post_visibility_only_me").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("post_visibility_friends").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("post_visibility_public").performScrollTo().assertIsDisplayed()
-        composeRule.onNodeWithTag("post_visibility_only_me").performScrollTo().performClick()
+        composeRule.onNodeWithTag("post_visibility_friends_of_friends").performScrollTo().performClick()
         composeRule.onNodeWithTag("publish_post_button").performScrollTo().performClick()
         composeRule.waitForIdle()
 
-        assertEquals(PostVisibility.ONLY_ME, publishedVisibility)
+        assertEquals(PostVisibility.FRIENDS_OF_FRIENDS, publishedVisibility)
     }
 
     @Test
@@ -187,5 +191,101 @@ class PrivacyAndVisibilityTest {
         composeRule.waitForIdle()
 
         assertEquals(PostVisibility.PUBLIC, updatedVisibility)
+    }
+
+    @Test
+    fun profileTab_showsLiveFollowCountsAndMutualFollowListRowClick() {
+        val friendProfile = PublicProfile(
+            userId = "u_friend",
+            displayName = "Ava Friend",
+            username = "ava_friend",
+            avatarBase64 = tinyPngBase64
+        )
+        var openedProfile: PublicProfile? = null
+
+        composeRule.setContent {
+            PulseGramTheme(darkTheme = true) {
+                ProfileTabScreen(
+                    privateUser = null,
+                    myProfile = PublicProfile(userId = "u_me", displayName = "Me", username = "me_handle"),
+                    posts = emptyList(),
+                    savedPostIds = emptySet(),
+                    followersProfiles = emptyList(), // simulates profile snapshot still hydrating
+                    followingProfiles = listOf(friendProfile),
+                    followingIds = setOf("u_friend", "u_hydrating"),
+                    followerIds = setOf("u_friend"),
+                    currentUserId = "u_me",
+                    isDarkTheme = true,
+                    ghostModeEnabled = false,
+                    biometricLockEnabled = false,
+                    onToggleDarkTheme = {},
+                    onToggleGhostMode = {},
+                    onToggleBiometricLock = {},
+                    onRequestNotificationPermission = {},
+                    onShowMessage = {},
+                    onToggleFollow = {},
+                    onMessageUser = {},
+                    onOpenUserProfile = { openedProfile = it },
+                    onUpdateProfile = { _, _, _, _, _, _, done -> done() },
+                    onSignOut = {}
+                )
+            }
+        }
+
+        // Counts reflect maxOf(profiles.size, ids.size) so they never falsely show 0 while hydrating
+        composeRule.onNode(
+            hasText("1") and hasAnyAncestor(hasTestTag("profile_followers_stat")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
+        composeRule.onNode(
+            hasText("2") and hasAnyAncestor(hasTestTag("profile_following_stat")),
+            useUnmergedTree = true
+        ).assertIsDisplayed()
+
+        // Open Following sheet and verify mutual indicator + row click opens profile
+        composeRule.onNodeWithTag("profile_following_stat").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Ava Friend").assertIsDisplayed()
+        composeRule.onNodeWithText("@ava_friend • Mutual").assertIsDisplayed()
+        composeRule.onNodeWithTag("follow_list_row_u_friend").performClick()
+        composeRule.waitForIdle()
+
+        assertEquals("u_friend", openedProfile?.userId)
+    }
+
+    @Test
+    fun feedTab_showsErrorRetryStateInsteadOfEmptyWhenLoadFails() {
+        var retried = false
+        composeRule.setContent {
+            PulseGramTheme(darkTheme = true) {
+                FeedTabScreen(
+                    myProfile = PublicProfile(userId = "u_me", displayName = "Me", username = "me_handle"),
+                    posts = emptyList(),
+                    statuses = emptyList(),
+                    directory = emptyList(),
+                    savedPostIds = emptySet(),
+                    currentUserId = "u_me",
+                    ghostModeEnabled = false,
+                    activeComments = emptyList(),
+                    onToggleGhostMode = {},
+                    onToggleLike = {},
+                    onToggleSave = { _, _ -> },
+                    onDeletePost = {},
+                    onOpenComments = {},
+                    onCloseComments = {},
+                    onCreatePost = { _, _, _, _, done -> done() },
+                    onAddStatusClick = {},
+                    onOpenAuthorStatuses = {},
+                    postsErrorMessage = "Network unavailable",
+                    onRefresh = { retried = true }
+                )
+            }
+        }
+
+        composeRule.onNodeWithTag("feed_error_state").assertIsDisplayed()
+        composeRule.onNodeWithText("Could not load posts").assertIsDisplayed()
+        composeRule.onNodeWithText("No posts yet").assertDoesNotExist()
+        composeRule.onNodeWithTag("feed_retry_button").performClick()
+        assertEquals(true, retried)
     }
 }

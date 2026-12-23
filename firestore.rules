@@ -38,6 +38,15 @@ service cloud.firestore {
              exists(/databases/$(database)/documents/public_profiles/$(targetUid)/followers/$(request.auth.uid));
     }
 
+    function isFollowedByUser(otherUid) {
+      return isSignedIn() &&
+             exists(/databases/$(database)/documents/public_profiles/$(request.auth.uid)/followers/$(otherUid));
+    }
+
+    function isMutualFriend(otherUid) {
+      return isFollowingUser(otherUid) && isFollowedByUser(otherUid);
+    }
+
     function isValidPrivateUser(data) {
       return data.userId is string && data.userId.size() >= 1 && data.userId.size() <= 128 &&
              data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 80 &&
@@ -237,7 +246,8 @@ service cloud.firestore {
              data.likedByUids is list && data.likedByUids.size() <= 1000 && (data.likedByUids.size() == 0 || data.likedByUids[0] is string) &&
              data.likesCount is int && data.likesCount >= 0 &&
              data.commentsCount is int && data.commentsCount >= 0 &&
-             (!('visibility' in data) || data.visibility in ['public', 'friends', 'only_me']) &&
+             (!('visibility' in data) || data.visibility in ['public', 'friends', 'friends_of_friends', 'only_me']) &&
+             (!('fofAudienceUids' in data) || (data.fofAudienceUids is list && data.fofAudienceUids.size() <= 200 && (data.fofAudienceUids.size() == 0 || data.fofAudienceUids[0] is string))) &&
              data.discoverable is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
@@ -534,23 +544,29 @@ service cloud.firestore {
       }
     }
 
-    // 5. Real-User Feed Posts & Comments (visibility: public, friends, or only_me)
+    // 5. Real-User Feed Posts & Comments (visibility: public, friends_of_friends, friends, or only_me)
     match /posts/{postId} {
       allow get: if isSignedIn() && isValidId(postId) && (
                       resource == null ||
                       existing().authorId == request.auth.uid ||
                       existing().get('visibility', 'friends') == 'public' ||
-                      (existing().get('visibility', 'friends') == 'friends' && isFollowingUser(existing().authorId))
+                      (existing().get('visibility', 'friends') == 'friends' && isFollowingUser(existing().authorId)) ||
+                      (existing().get('visibility', 'friends') == 'friends_of_friends' && (
+                        isFollowingUser(existing().authorId) ||
+                        request.auth.uid in existing().get('fofAudienceUids', [])
+                      ))
                     );
       allow list: if isSignedIn() && (
                        resource.data.authorId == request.auth.uid ||
                        resource.data.visibility == 'public' ||
-                       (resource.data.visibility == 'friends' && isFollowingUser(resource.data.authorId))
+                       (resource.data.visibility == 'friends' && isFollowingUser(resource.data.authorId)) ||
+                       (resource.data.visibility == 'friends_of_friends' && isFollowingUser(resource.data.authorId)) ||
+                       (resource.data.visibility == 'friends_of_friends' && request.auth.uid in resource.data.fofAudienceUids)
                      );
       allow create: if isSignedIn() && isValidId(postId) &&
                        incoming().authorId == request.auth.uid &&
                        incoming().keys().hasAll(['authorId', 'authorName', 'authorHandle', 'imageBase64', 'caption', 'likedByUids', 'likesCount', 'commentsCount', 'discoverable', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'imageBase64', 'caption', 'location', 'likedByUids', 'likesCount', 'commentsCount', 'visibility', 'discoverable', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'imageBase64', 'caption', 'location', 'likedByUids', 'likesCount', 'commentsCount', 'visibility', 'fofAudienceUids', 'discoverable', 'createdAt', 'updatedAt']) &&
                        isValidFeedPost(incoming());
       allow update: if isSignedIn() && isValidId(postId) &&
                        incoming().authorId == existing().authorId &&
@@ -560,7 +576,7 @@ service cloud.firestore {
                          incoming().diff(existing()).affectedKeys().hasOnly(['commentsCount', 'updatedAt']) ||
                          (
                            existing().authorId == request.auth.uid &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['visibility', 'discoverable', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['visibility', 'discoverable', 'fofAudienceUids', 'updatedAt'])
                          )
                        );
       allow delete: if isSignedIn() && isValidId(postId) && existing().authorId == request.auth.uid;
@@ -586,16 +602,16 @@ service cloud.firestore {
       }
     }
 
-    // 6. 24-Hour Statuses (strictly visible to author and followers only)
+    // 6. 24-Hour Statuses (strictly visible to author and mutual friends only)
     match /statuses/{statusId} {
       allow get: if isSignedIn() && isValidId(statusId) && (
                       resource == null ||
                       existing().authorId == request.auth.uid ||
-                      isFollowingUser(existing().authorId)
+                      isMutualFriend(existing().authorId)
                     );
       allow list: if isSignedIn() && (
                        resource.data.authorId == request.auth.uid ||
-                       isFollowingUser(resource.data.authorId)
+                       isMutualFriend(resource.data.authorId)
                      );
       allow create: if isSignedIn() && isValidId(statusId) &&
                        incoming().authorId == request.auth.uid &&
@@ -603,7 +619,7 @@ service cloud.firestore {
                        incoming().keys().hasOnly(['authorId', 'authorName', 'authorHandle', 'authorAvatarBase64', 'textStatus', 'textContent', 'gradientIndex', 'fontStyleIndex', 'imageBase64', 'caption', 'viewerIds', 'viewerNames', 'viewerTimestamps', 'reactions', 'pollQuestion', 'pollOptions', 'pollVotes', 'discoverable', 'expiresAtMs', 'createdAt', 'updatedAt']) &&
                        isValidStatusStory(incoming());
       allow update: if isSignedIn() && isValidId(statusId) &&
-                       (existing().authorId == request.auth.uid || isFollowingUser(existing().authorId)) &&
+                       (existing().authorId == request.auth.uid || isMutualFriend(existing().authorId)) &&
                        incoming().authorId == existing().authorId &&
                        incoming().createdAt == existing().createdAt &&
                        isValidStatusStory(incoming()) && (

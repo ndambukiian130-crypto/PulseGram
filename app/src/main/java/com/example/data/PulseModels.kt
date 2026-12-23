@@ -288,9 +288,10 @@ enum class PostVisibility(
     val label: String,
     val description: String
 ) {
+    ONLY_ME("only_me", "Only Me", "Only visible to you"),
     FRIENDS("friends", "Friends", "Only followers can see this post"),
-    PUBLIC("public", "Public", "Anyone on PulseGram can see this post"),
-    ONLY_ME("only_me", "Only Me", "Only visible to you");
+    FRIENDS_OF_FRIENDS("friends_of_friends", "Friends of Friends", "Your followers and their followers"),
+    PUBLIC("public", "Public", "Anyone on PulseGram can see this post");
 
     companion object {
         fun fromWire(raw: String?): PostVisibility =
@@ -313,6 +314,7 @@ data class FeedPost(
     val likesCount: Long = 0L,
     val commentsCount: Long = 0L,
     val visibility: String = PostVisibility.FRIENDS.wireValue,
+    val fofAudienceUids: List<String> = emptyList(),
     val discoverable: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null

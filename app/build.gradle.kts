@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.pulsegram.kxmpzq"
     minSdk = 24
     targetSdk = 37
-    versionCode = 24
-    versionName = "24.0"
+    versionCode = 25
+    versionName = "25.0"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

@@ -68,6 +68,7 @@ fun UserProfileSheet(
     user: PublicProfile,
     posts: List<FeedPost>,
     isFollowing: Boolean,
+    followsYou: Boolean = false,
     isSelf: Boolean,
     ghostModeEnabled: Boolean,
     onDismiss: () -> Unit,
@@ -226,11 +227,29 @@ fun UserProfileSheet(
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = "@${user.username}",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.primary
-                    )
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = "@${user.username}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+                        if (!isSelf && followsYou) {
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.primaryContainer
+                            ) {
+                                Text(
+                                    text = if (isFollowing) "Mutual" else "Follows you",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
+                    }
                     if (user.bio.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Text(

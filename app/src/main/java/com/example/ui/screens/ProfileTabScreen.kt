@@ -144,6 +144,7 @@ fun ProfileTabScreen(
     followersProfiles: List<PublicProfile>,
     followingProfiles: List<PublicProfile>,
     followingIds: Set<String>,
+    followerIds: Set<String> = emptySet(),
     blockedUsers: List<BlockedUser> = emptyList(),
     callRelayConfig: CallRelayConfig = CallRelayConfig(),
     currentUserId: String,
@@ -171,6 +172,7 @@ fun ProfileTabScreen(
     onShowMessage: (String) -> Unit,
     onToggleFollow: (PublicProfile) -> Unit,
     onMessageUser: (PublicProfile) -> Unit,
+    onOpenUserProfile: (PublicProfile) -> Unit = {},
     onUpdateProfile: (
         displayName: String,
         username: String,
@@ -469,13 +471,13 @@ fun ProfileTabScreen(
                             tag = "profile_posts_stat"
                         )
                         StatBlock(
-                            value = followersProfiles.size.toString(),
+                            value = maxOf(followersProfiles.size, followerIds.size).toString(),
                             label = "Followers",
                             onClick = { activeFollowSheetMode = FollowListMode.FOLLOWERS },
                             tag = "profile_followers_stat"
                         )
                         StatBlock(
-                            value = followingProfiles.size.toString(),
+                            value = maxOf(followingProfiles.size, followingIds.size).toString(),
                             label = "Following",
                             onClick = { activeFollowSheetMode = FollowListMode.FOLLOWING },
                             tag = "profile_following_stat"
@@ -708,7 +710,12 @@ fun ProfileTabScreen(
             mode = mode,
             profiles = list,
             followingIds = followingIds,
+            followerIds = followerIds,
             onDismiss = { activeFollowSheetMode = null },
+            onOpenUserProfile = { user ->
+                activeFollowSheetMode = null
+                onOpenUserProfile(user)
+            },
             onToggleFollow = onToggleFollow,
             onMessageUser = { user ->
                 activeFollowSheetMode = null
@@ -1490,7 +1497,9 @@ private fun FollowListBottomSheet(
     mode: FollowListMode,
     profiles: List<PublicProfile>,
     followingIds: Set<String>,
+    followerIds: Set<String> = emptySet(),
     onDismiss: () -> Unit,
+    onOpenUserProfile: (PublicProfile) -> Unit = {},
     onToggleFollow: (PublicProfile) -> Unit,
     onMessageUser: (PublicProfile) -> Unit
 ) {
@@ -1534,7 +1543,7 @@ private fun FollowListBottomSheet(
                     )
                     Spacer(modifier = Modifier.height(4.dp))
                     Text(
-                        text = "Invite friends or discover real users in the Explore tab.",
+                        text = "Search a friend's exact @username in Explore to connect.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center
@@ -1550,10 +1559,14 @@ private fun FollowListBottomSheet(
                 ) {
                     items(profiles, key = { it.userId }) { user ->
                         val isFollowing = user.userId in followingIds
+                        val followsYou = user.userId in followerIds
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 4.dp),
+                                .clip(RoundedCornerShape(10.dp))
+                                .clickable { onOpenUserProfile(user) }
+                                .padding(vertical = 6.dp, horizontal = 4.dp)
+                                .testTag("follow_list_row_${user.userId}"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             PulseAvatar(
@@ -1572,9 +1585,15 @@ private fun FollowListBottomSheet(
                                     overflow = TextOverflow.Ellipsis
                                 )
                                 Text(
-                                    text = "@${user.username}",
+                                    text = buildString {
+                                        append("@${user.username}")
+                                        if (isFollowing && followsYou) append(" • Mutual")
+                                        else if (followsYou) append(" • Follows you")
+                                    },
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             IconButton(onClick = { onMessageUser(user) }) {

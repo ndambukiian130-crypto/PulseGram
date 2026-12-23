@@ -54,6 +54,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
+import androidx.compose.material.icons.filled.Groups
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.People
@@ -180,6 +181,7 @@ fun FeedTabScreen(
     onLoadMorePosts: () -> Unit = {},
     unreadActivityCount: Int = 0,
     onOpenNotifications: () -> Unit = {},
+    postsErrorMessage: String? = null,
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
@@ -420,7 +422,45 @@ fun FeedTabScreen(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
             }
 
-            if (posts.isEmpty()) {
+            if (posts.isEmpty() && !postsErrorMessage.isNullOrBlank()) {
+                item(key = "error_feed") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(36.dp)
+                            .testTag("feed_error_state"),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PhotoCamera,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(48.dp)
+                        )
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text(
+                            text = stringResource(R.string.feed_load_error_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onBackground
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = postsErrorMessage,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center
+                        )
+                        Spacer(modifier = Modifier.height(16.dp))
+                        Button(
+                            onClick = onRefresh,
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier.testTag("feed_retry_button")
+                        ) {
+                            Text(stringResource(R.string.feed_retry_button))
+                        }
+                    }
+                }
+            } else if (posts.isEmpty()) {
                 item(key = "empty_feed") {
                     Column(
                         modifier = Modifier
@@ -734,11 +774,13 @@ fun FeedPostCard(
             val vis = post.postVisibility
             val visIcon = when (vis) {
                 PostVisibility.PUBLIC -> Icons.Filled.Public
+                PostVisibility.FRIENDS_OF_FRIENDS -> Icons.Filled.Groups
                 PostVisibility.FRIENDS -> Icons.Filled.People
                 PostVisibility.ONLY_ME -> Icons.Filled.Lock
             }
             val visLabel = when (vis) {
                 PostVisibility.PUBLIC -> stringResource(R.string.post_visibility_public)
+                PostVisibility.FRIENDS_OF_FRIENDS -> stringResource(R.string.post_visibility_fof_short)
                 PostVisibility.FRIENDS -> stringResource(R.string.post_visibility_friends)
                 PostVisibility.ONLY_ME -> stringResource(R.string.post_visibility_only_me)
             }
@@ -789,9 +831,10 @@ fun FeedPostCard(
                         onDismissRequest = { showVisMenu = false }
                     ) {
                         listOf(
+                            Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock),
                             Triple(PostVisibility.FRIENDS, R.string.post_visibility_friends, Icons.Filled.People),
-                            Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public),
-                            Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock)
+                            Triple(PostVisibility.FRIENDS_OF_FRIENDS, R.string.post_visibility_friends_of_friends, Icons.Filled.Groups),
+                            Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public)
                         ).forEach { (option, labelRes, icon) ->
                             DropdownMenuItem(
                                 text = { Text(stringResource(labelRes)) },
@@ -1240,69 +1283,74 @@ internal fun CreatePostSheet(
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
             Spacer(modifier = Modifier.height(6.dp))
-            Row(
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                listOf(
+                val options = listOf(
+                    Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock),
                     Triple(PostVisibility.FRIENDS, R.string.post_visibility_friends, Icons.Filled.People),
-                    Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public),
-                    Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock)
-                ).forEach { (option, labelRes, icon) ->
-                    val isSelected = selectedVisibility == option
-                    val tagSuffix = when (option) {
-                        PostVisibility.FRIENDS -> "friends"
-                        PostVisibility.PUBLIC -> "public"
-                        PostVisibility.ONLY_ME -> "only_me"
-                    }
-                    Surface(
-                        shape = RoundedCornerShape(12.dp),
-                        color = if (isSelected) {
-                            MaterialTheme.colorScheme.primaryContainer
-                        } else {
-                            MaterialTheme.colorScheme.surfaceContainer
-                        },
-                        border = BorderStroke(
-                            width = if (isSelected) 1.5.dp else 1.dp,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
-                            }
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .defaultMinSize(minHeight = 48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { selectedVisibility = option }
-                            .testTag("post_visibility_$tagSuffix")
+                    Triple(PostVisibility.FRIENDS_OF_FRIENDS, R.string.post_visibility_friends_of_friends, Icons.Filled.Groups),
+                    Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public)
+                )
+                options.chunked(2).forEach { rowItems ->
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
-                        ) {
-                            Icon(
-                                imageVector = icon,
-                                contentDescription = null,
-                                tint = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(4.dp))
-                            Text(
-                                text = stringResource(labelRes),
-                                style = MaterialTheme.typography.labelLarge,
+                        rowItems.forEach { (option, labelRes, icon) ->
+                            val isSelected = selectedVisibility == option
+                            val tagSuffix = option.wireValue
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
                                 color = if (isSelected) {
-                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                    MaterialTheme.colorScheme.primaryContainer
                                 } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                    MaterialTheme.colorScheme.surfaceContainer
                                 },
-                                maxLines = 1
-                            )
+                                border = BorderStroke(
+                                    width = if (isSelected) 1.5.dp else 1.dp,
+                                    color = if (isSelected) {
+                                        MaterialTheme.colorScheme.primary
+                                    } else {
+                                        MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                                    }
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .defaultMinSize(minHeight = 48.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .clickable { selectedVisibility = option }
+                                    .testTag("post_visibility_$tagSuffix")
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = icon,
+                                        contentDescription = null,
+                                        tint = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        text = stringResource(labelRes),
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = if (isSelected) {
+                                            MaterialTheme.colorScheme.onPrimaryContainer
+                                        } else {
+                                            MaterialTheme.colorScheme.onSurfaceVariant
+                                        },
+                                        maxLines = 1
+                                    )
+                                }
+                            }
                         }
                     }
                 }
