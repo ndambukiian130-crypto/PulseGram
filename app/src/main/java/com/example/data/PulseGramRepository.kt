@@ -142,6 +142,25 @@ class PulseGramRepository(
     fun observeSavedPostIds(userId: String): Flow<Set<String>> =
         observeSavedPostsTags(userId).map { it.keys }
 
+    fun observeNotifications(userId: String): Flow<List<ActivityNotification>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/notifications"
+        emitAll(
+            db.collection("users").document(uid).collection("notifications")
+                .orderBy("createdAt", Query.Direction.DESCENDING)
+                .limit(100)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(
+                        ActivityNotification::class.java,
+                        DocumentSnapshot.ServerTimestampBehavior.ESTIMATE
+                    )
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
     fun observeChats(userId: String): Flow<List<ChatThread>> = flow {
         val uid = requireUserId()
         check(uid == userId)
@@ -1104,7 +1123,10 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun toggleFollow(targetProfile: PublicProfile): Result<Boolean> {
+    suspend fun toggleFollow(
+        targetProfile: PublicProfile,
+        actorProfile: PublicProfile? = null
+    ): Result<Boolean> {
         var docPath = "public_profiles/${targetProfile.userId}"
         return try {
             val uid = requireUserId()
@@ -1168,6 +1190,16 @@ class PulseGramRepository(
                 )
                 nextFollowing
             }.await()
+
+            if (nowFollowing && actorProfile != null) {
+                createActivityNotification(
+                    recipientUid = targetProfile.userId,
+                    actorProfile = actorProfile,
+                    type = ActivityNotificationType.FOLLOW,
+                    targetId = uid,
+                    targetSnippet = ""
+                )
+            }
 
             Result.success(nowFollowing)
         } catch (e: CancellationException) {
@@ -2026,19 +2058,23 @@ class PulseGramRepository(
         }
     }
 
-    suspend fun toggleLike(post: FeedPost): Result<Unit> {
+    suspend fun toggleLike(
+        post: FeedPost,
+        actorProfile: PublicProfile? = null
+    ): Result<Unit> {
         var docPath = "posts/${post.id}"
         return try {
             val uid = requireUserId()
             val postRef = db.collection("posts").document(post.id)
             docPath = postRef.path
 
-            db.runTransaction { tx ->
+            val addedLike = db.runTransaction { tx ->
                 val snap = tx.get(postRef)
                 val currentLiked = (snap.get("likedByUids") as? List<*>)
                     ?.filterIsInstance<String>()
                     .orEmpty()
-                val nextList = if (uid in currentLiked) {
+                val alreadyLiked = uid in currentLiked
+                val nextList = if (alreadyLiked) {
                     currentLiked.filterNot { it == uid }
                 } else {
                     (currentLiked + uid).distinct()
@@ -2051,7 +2087,18 @@ class PulseGramRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
+                !alreadyLiked
             }.await()
+
+            if (addedLike && actorProfile != null && post.authorId.isNotBlank() && post.authorId != uid) {
+                createActivityNotification(
+                    recipientUid = post.authorId,
+                    actorProfile = actorProfile,
+                    type = ActivityNotificationType.LIKE,
+                    targetId = post.id,
+                    targetSnippet = post.caption.trim().take(120)
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2236,6 +2283,20 @@ class PulseGramRepository(
                 )
             )
             batch.commit().await()
+
+            if (post.authorId.isNotBlank() && post.authorId != uid) {
+                createActivityNotification(
+                    recipientUid = post.authorId,
+                    actorProfile = profile,
+                    type = if (replyToCommentId.isNotBlank()) {
+                        ActivityNotificationType.REPLY
+                    } else {
+                        ActivityNotificationType.COMMENT
+                    },
+                    targetId = post.id,
+                    targetSnippet = clean.take(180)
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2366,7 +2427,9 @@ class PulseGramRepository(
 
     suspend fun toggleStatusReaction(
         statusId: String,
-        emoji: String
+        emoji: String,
+        targetAuthorId: String = "",
+        actorProfile: PublicProfile? = null
     ): Result<Unit> {
         var docPath = "statuses/$statusId"
         return try {
@@ -2375,9 +2438,9 @@ class PulseGramRepository(
             require(cleanEmoji.isNotEmpty()) { "Reaction cannot be empty" }
             val ref = db.collection("statuses").document(statusId)
             docPath = ref.path
-            db.runTransaction { tx ->
+            val addedReaction = db.runTransaction { tx ->
                 val snap = tx.get(ref)
-                if (!snap.exists()) return@runTransaction
+                if (!snap.exists()) return@runTransaction false
                 val raw = snap.get("reactions") as? Map<*, *>
                 val current = mutableMapOf<String, String>()
                 raw?.forEach { (k, v) ->
@@ -2385,11 +2448,12 @@ class PulseGramRepository(
                         current[k] = v
                     }
                 }
-                if (current[uid] == cleanEmoji) {
+                val removing = current[uid] == cleanEmoji
+                if (removing) {
                     current.remove(uid)
                 } else {
                     if (current.size >= 200 && uid !in current) {
-                        return@runTransaction
+                        return@runTransaction false
                     }
                     current[uid] = cleanEmoji
                 }
@@ -2400,7 +2464,18 @@ class PulseGramRepository(
                         "updatedAt" to FieldValue.serverTimestamp()
                     )
                 )
+                !removing
             }.await()
+
+            if (addedReaction && actorProfile != null && targetAuthorId.isNotBlank() && targetAuthorId != uid) {
+                createActivityNotification(
+                    recipientUid = targetAuthorId,
+                    actorProfile = actorProfile,
+                    type = ActivityNotificationType.STORY_REACTION,
+                    targetId = statusId,
+                    targetSnippet = cleanEmoji
+                )
+            }
             Result.success(Unit)
         } catch (e: CancellationException) {
             throw e
@@ -2912,6 +2987,142 @@ class PulseGramRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.CREATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun createActivityNotification(
+        recipientUid: String,
+        actorProfile: PublicProfile,
+        type: ActivityNotificationType,
+        targetId: String = "",
+        targetSnippet: String = ""
+    ): Result<Unit> {
+        val cleanRecipient = recipientUid.trim()
+        if (cleanRecipient.isEmpty()) return Result.success(Unit)
+        var docPath = "users/$cleanRecipient/notifications"
+        return try {
+            val uid = requireUserId()
+            if (uid == cleanRecipient) return Result.success(Unit)
+            val notificationId = newDocId("ntf")
+            val ref = db.collection("users").document(cleanRecipient)
+                .collection("notifications").document(notificationId)
+            docPath = ref.path
+
+            val payload = mutableMapOf<String, Any>(
+                "recipientUid" to cleanRecipient,
+                "actorUid" to uid,
+                "actorName" to actorProfile.displayName.ifBlank { "Pulse User" }.take(80),
+                "type" to type.wireValue,
+                "read" to false,
+                "createdAt" to FieldValue.serverTimestamp(),
+                "updatedAt" to FieldValue.serverTimestamp()
+            )
+            val cleanHandle = actorProfile.username.trim().take(40)
+            if (cleanHandle.isNotEmpty()) {
+                payload["actorHandle"] = cleanHandle
+            }
+            val safeAvatar = actorProfile.avatarBase64.takeIf { it.isNotBlank() && it.length <= MediaBudget.MAX_AVATAR_BASE64_CHARS }
+            if (safeAvatar != null) {
+                payload["actorAvatarBase64"] = safeAvatar
+            }
+            val cleanTargetId = targetId.trim().take(128)
+            if (cleanTargetId.isNotEmpty()) {
+                payload["targetId"] = cleanTargetId
+            }
+            val cleanSnippet = targetSnippet.trim().take(200)
+            if (cleanSnippet.isNotEmpty()) {
+                payload["targetSnippet"] = cleanSnippet
+            }
+
+            ref.set(payload).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Notification delivery is best-effort and must not fail the primary social action.
+            android.util.Log.w("PulseGramRepo", "Best-effort notification write failed at $docPath: ${e.localizedMessage}")
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markNotificationRead(notificationId: String): Result<Unit> {
+        val cleanId = notificationId.trim()
+        if (cleanId.isEmpty() || cleanId.startsWith(ActivityNotification.DERIVED_PREFIX)) {
+            return Result.success(Unit)
+        }
+        var docPath = "users/me/notifications/$cleanId"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("users").document(uid)
+                .collection("notifications").document(cleanId)
+            docPath = ref.path
+            ref.update(
+                mapOf(
+                    "read" to true,
+                    "updatedAt" to FieldValue.serverTimestamp()
+                )
+            ).await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun markAllNotificationsRead(notificationIds: Collection<String>): Result<Unit> {
+        val remoteIds = notificationIds
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith(ActivityNotification.DERIVED_PREFIX) }
+            .distinct()
+        if (remoteIds.isEmpty()) return Result.success(Unit)
+        var docPath = "users/me/notifications"
+        return try {
+            val uid = requireUserId()
+            docPath = "users/$uid/notifications"
+            remoteIds.chunked(400).forEach { chunk ->
+                val batch = db.batch()
+                chunk.forEach { id ->
+                    val ref = db.collection("users").document(uid)
+                        .collection("notifications").document(id)
+                    batch.update(
+                        ref,
+                        mapOf(
+                            "read" to true,
+                            "updatedAt" to FieldValue.serverTimestamp()
+                        )
+                    )
+                }
+                batch.commit().await()
+            }
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun deleteNotification(notificationId: String): Result<Unit> {
+        val cleanId = notificationId.trim()
+        if (cleanId.isEmpty() || cleanId.startsWith(ActivityNotification.DERIVED_PREFIX)) {
+            return Result.success(Unit)
+        }
+        var docPath = "users/me/notifications/$cleanId"
+        return try {
+            val uid = requireUserId()
+            val ref = db.collection("users").document(uid)
+                .collection("notifications").document(cleanId)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }

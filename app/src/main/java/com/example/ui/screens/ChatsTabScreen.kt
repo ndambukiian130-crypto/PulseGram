@@ -141,6 +141,8 @@ fun ChatsTabScreen(
     onCreateGroupChat: (groupName: String, members: List<PublicProfile>, groupAvatarBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit,
+    unreadActivityCount: Int = 0,
+    onOpenNotifications: () -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
@@ -285,6 +287,10 @@ fun ChatsTabScreen(
                             horizontalArrangement = Arrangement.spacedBy(4.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
+                            NotificationsBellButton(
+                                unreadCount = unreadActivityCount,
+                                onClick = onOpenNotifications
+                            )
                             IconButton(
                                 onClick = { onToggleDarkTheme(!isDarkTheme) },
                                 modifier = Modifier.testTag("global_theme_toggle_button")

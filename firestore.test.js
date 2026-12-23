@@ -872,6 +872,91 @@ test("Saved post tags allow owner-only updates and enforce max 10 tags", async (
   );
 });
 
+test("Activity notifications enforce actor authenticity, no self-notify, and owner-only read/update/delete", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 2000);
+  const notifRefForBob = bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_like_1");
+
+  await assertSucceeds(
+    notifRefForBob.set({
+      recipientUid: ALICE_UID,
+      actorUid: BOB_UID,
+      actorName: "Bob",
+      actorHandle: "bob_dev",
+      type: "like",
+      targetId: "post_123",
+      targetSnippet: "Loved your sunset shot!",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_self").set({
+      recipientUid: ALICE_UID,
+      actorUid: ALICE_UID,
+      actorName: "Alice",
+      type: "like",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    charlieDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_spoof").set({
+      recipientUid: ALICE_UID,
+      actorUid: BOB_UID,
+      actorName: "Bob",
+      type: "follow",
+      read: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_bad_read").set({
+      recipientUid: ALICE_UID,
+      actorUid: BOB_UID,
+      actorName: "Bob",
+      type: "comment",
+      read: true,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+
+  await assertFails(
+    bobDb.collection("users").doc(ALICE_UID).collection("notifications").get()
+  );
+  await assertFails(
+    charlieDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_like_1").get()
+  );
+
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications")
+      .orderBy("createdAt", "desc")
+      .limit(50)
+      .get()
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_like_1").update({
+      read: true,
+      updatedAt: new Date(Date.now() - 1000),
+    })
+  );
+  await assertFails(
+    notifRefForBob.update({ read: true, updatedAt: new Date(Date.now() - 500) })
+  );
+  await assertSucceeds(
+    aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_like_1").delete()
+  );
+});
+
 
 
 

@@ -97,6 +97,20 @@ service cloud.firestore {
              data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
+    function isValidActivityNotification(data) {
+      return data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+             data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+             data.actorName is string && data.actorName.size() >= 1 && data.actorName.size() <= 80 &&
+             (!('actorHandle' in data) || (data.actorHandle is string && data.actorHandle.size() <= 40)) &&
+             (!('actorAvatarBase64' in data) || (data.actorAvatarBase64 is string && data.actorAvatarBase64.size() <= 300000)) &&
+             data.type in ['like', 'comment', 'reply', 'follow', 'story_reaction'] &&
+             (!('targetId' in data) || (data.targetId is string && data.targetId.size() <= 128)) &&
+             (!('targetSnippet' in data) || (data.targetSnippet is string && data.targetSnippet.size() <= 200)) &&
+             data.read is bool &&
+             data.createdAt is timestamp && data.createdAt <= request.time &&
+             data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
     function isValidChatThread(data) {
       return data.isGroup is bool &&
              (!('groupName' in data) || (data.groupName is string && data.groupName.size() <= 80)) &&
@@ -336,6 +350,27 @@ service cloud.firestore {
                          isValidCallBackup(incoming());
         allow update: if false;
         allow delete: if isOwner(userId) && isValidId(backupId);
+      }
+
+      match /notifications/{notificationId} {
+        allow get: if isOwner(userId) && isValidId(notificationId);
+        allow list: if isOwner(userId);
+        allow create: if isSignedIn() && isValidId(notificationId) && isValidId(userId) &&
+                         request.auth.uid != userId &&
+                         incoming().recipientUid == userId &&
+                         incoming().actorUid == request.auth.uid &&
+                         incoming().read == false &&
+                         incoming().keys().hasAll(['recipientUid', 'actorUid', 'actorName', 'type', 'read', 'createdAt', 'updatedAt']) &&
+                         incoming().keys().hasOnly(['recipientUid', 'actorUid', 'actorName', 'actorHandle', 'actorAvatarBase64', 'type', 'targetId', 'targetSnippet', 'read', 'createdAt', 'updatedAt']) &&
+                         isValidActivityNotification(incoming());
+        allow update: if isOwner(userId) && isValidId(notificationId) &&
+                         incoming().recipientUid == existing().recipientUid &&
+                         incoming().actorUid == existing().actorUid &&
+                         incoming().type == existing().type &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['read', 'updatedAt']) &&
+                         isValidActivityNotification(incoming());
+        allow delete: if isOwner(userId) && isValidId(notificationId);
       }
     }
 

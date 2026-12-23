@@ -366,3 +366,44 @@ data class CallHistoryBackup(
     val payload: String = "",
     @ServerTimestamp val createdAt: Timestamp? = null
 )
+
+enum class ActivityNotificationType(val wireValue: String) {
+    LIKE("like"),
+    COMMENT("comment"),
+    REPLY("reply"),
+    FOLLOW("follow"),
+    STORY_REACTION("story_reaction");
+
+    companion object {
+        fun fromWire(raw: String?): ActivityNotificationType =
+            entries.firstOrNull { it.wireValue == raw?.trim()?.lowercase() } ?: LIKE
+    }
+}
+
+@Keep
+@IgnoreExtraProperties
+data class ActivityNotification(
+    @DocumentId val id: String = "",
+    val recipientUid: String = "",
+    val actorUid: String = "",
+    val actorName: String = "",
+    val actorHandle: String = "",
+    val actorAvatarBase64: String = "",
+    val type: String = ActivityNotificationType.LIKE.wireValue,
+    val targetId: String = "",
+    val targetSnippet: String = "",
+    val read: Boolean = false,
+    @ServerTimestamp val createdAt: Timestamp? = null,
+    @ServerTimestamp val updatedAt: Timestamp? = null
+) {
+    val notificationType: ActivityNotificationType
+        get() = ActivityNotificationType.fromWire(type)
+
+    val isDerived: Boolean
+        get() = id.startsWith(DERIVED_PREFIX)
+
+    companion object {
+        const val DERIVED_PREFIX = "derived_"
+    }
+}
+

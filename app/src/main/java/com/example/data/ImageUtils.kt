@@ -162,6 +162,22 @@ object ImageUtils {
         sourceBase64: String,
         matrixValues: FloatArray,
         preset: ImagePreset = ImagePreset.POST_PHOTO
+    ): String? = applyColorMatrixAndVignetteToBase64(
+        sourceBase64 = sourceBase64,
+        matrixValues = matrixValues,
+        vignetteStrength = 0f,
+        preset = preset
+    )
+
+    /**
+     * Bakes a combined 4x5 color matrix and optional radial dark vignette directly into
+     * a Base64-encoded image while strictly enforcing the [preset] byte budget.
+     */
+    suspend fun applyColorMatrixAndVignetteToBase64(
+        sourceBase64: String,
+        matrixValues: FloatArray,
+        vignetteStrength: Float = 0f,
+        preset: ImagePreset = ImagePreset.POST_PHOTO
     ): String? = withContext(Dispatchers.IO) {
         if (sourceBase64.isBlank()) return@withContext null
         try {
@@ -175,6 +191,28 @@ object ImageUtils {
             }
             canvas.drawBitmap(src, 0f, 0f, paint)
             src.recycle()
+
+            val clampedVignette = vignetteStrength.coerceIn(0f, 1f)
+            if (clampedVignette >= 0.005f) {
+                val cx = filtered.width * 0.5f
+                val cy = filtered.height * 0.5f
+                val radius = max(filtered.width, filtered.height) * 0.72f
+                val outerAlpha = (clampedVignette * 0.78f * 255f).roundToInt().coerceIn(0, 220)
+                val edgeColor = android.graphics.Color.argb(outerAlpha, 0, 0, 0)
+                val midAlpha = (outerAlpha * 0.35f).roundToInt()
+                val midColor = android.graphics.Color.argb(midAlpha, 0, 0, 0)
+                val vignettePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                    shader = android.graphics.RadialGradient(
+                        cx,
+                        cy,
+                        radius,
+                        intArrayOf(android.graphics.Color.TRANSPARENT, midColor, edgeColor),
+                        floatArrayOf(0.35f, 0.72f, 1f),
+                        android.graphics.Shader.TileMode.CLAMP
+                    )
+                }
+                canvas.drawRect(0f, 0f, filtered.width.toFloat(), filtered.height.toFloat(), vignettePaint)
+            }
 
             encodeBitmapWithinBudget(
                 bitmap = filtered,

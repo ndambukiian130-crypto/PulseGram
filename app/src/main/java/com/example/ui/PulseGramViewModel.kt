@@ -7,6 +7,9 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.data.ActivityHighlightPreferences
+import com.example.data.ActivityNotification
+import com.example.data.ActivityNotificationType
 import com.example.data.BlockedUser
 import com.example.data.CallHistoryBackup
 import com.example.data.CallRelayConfig
@@ -89,6 +92,7 @@ class PulseGramViewModel(
     private val voiceAudioManager = VoiceAudioManager(appCtx, viewModelScope)
     private val locationShareManager = com.example.data.LocationShareManager(appCtx, viewModelScope)
     private val feedbackEffects = com.example.data.FeedbackEffectsManager(appCtx, viewModelScope)
+    private val activityHighlightPrefs = ActivityHighlightPreferences(appCtx, currentUserId)
     val webRtcCallManager = WebRtcCallManager(appCtx)
 
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
@@ -417,6 +421,142 @@ class PulseGramViewModel(
             else -> statusUi
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
+
+    private val remoteNotificationsState: StateFlow<List<ActivityNotification>> =
+        repository.observeNotifications(currentUserId)
+            .catch { emit(emptyList()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+    val activityHighlightsState: StateFlow<List<ActivityNotification>> = combine(
+        remoteNotificationsState,
+        postsState,
+        followersProfilesState,
+        statusesState,
+        allPublicProfilesState,
+        activityHighlightPrefs.readIds,
+        activityHighlightPrefs.dismissedIds
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val remote = values[0] as List<ActivityNotification>
+        @Suppress("UNCHECKED_CAST")
+        val postsUi = values[1] as UiState<List<FeedPost>>
+        @Suppress("UNCHECKED_CAST")
+        val followers = values[2] as List<PublicProfile>
+        @Suppress("UNCHECKED_CAST")
+        val statusesUi = values[3] as UiState<List<StatusStory>>
+        @Suppress("UNCHECKED_CAST")
+        val profilesUi = values[4] as UiState<List<PublicProfile>>
+        @Suppress("UNCHECKED_CAST")
+        val localReadIds = values[5] as Set<String>
+        @Suppress("UNCHECKED_CAST")
+        val dismissedIds = values[6] as Set<String>
+
+        val profilesById = (profilesUi as? UiState.Success)?.data.orEmpty().associateBy { it.userId }
+        val posts = (postsUi as? UiState.Success)?.data.orEmpty()
+        val statuses = (statusesUi as? UiState.Success)?.data.orEmpty()
+
+        val remoteKeys = remote.mapTo(HashSet(remote.size)) { item ->
+            "${item.type}|${item.actorUid}|${item.targetId}"
+        }
+
+        val derived = mutableListOf<ActivityNotification>()
+
+        // Derive likes on the current user's posts if no Firestore doc already covers the pair.
+        posts.asSequence()
+            .filter { it.authorId == currentUserId }
+            .forEach { post ->
+                post.likedByUids.asSequence()
+                    .filter { it != currentUserId }
+                    .forEach { likerUid ->
+                        val dedupKey = "${ActivityNotificationType.LIKE.wireValue}|$likerUid|${post.id}"
+                        val derivedId = "${ActivityNotification.DERIVED_PREFIX}like_${post.id}_$likerUid"
+                        if (dedupKey !in remoteKeys && derivedId !in dismissedIds) {
+                            val actor = profilesById[likerUid]
+                            derived.add(
+                                ActivityNotification(
+                                    id = derivedId,
+                                    recipientUid = currentUserId,
+                                    actorUid = likerUid,
+                                    actorName = actor?.displayName?.ifBlank { "Pulse User" } ?: "Pulse User",
+                                    actorHandle = actor?.username.orEmpty(),
+                                    actorAvatarBase64 = actor?.avatarBase64.orEmpty(),
+                                    type = ActivityNotificationType.LIKE.wireValue,
+                                    targetId = post.id,
+                                    targetSnippet = post.caption.trim().take(120),
+                                    read = derivedId in localReadIds,
+                                    createdAt = post.updatedAt ?: post.createdAt,
+                                    updatedAt = post.updatedAt ?: post.createdAt
+                                )
+                            )
+                        }
+                    }
+            }
+
+        // Derive current followers if no Firestore follow notification covers them.
+        followers.forEach { follower ->
+            if (follower.userId != currentUserId) {
+                val dedupKey = "${ActivityNotificationType.FOLLOW.wireValue}|${follower.userId}|${follower.userId}"
+                val derivedId = "${ActivityNotification.DERIVED_PREFIX}follow_${follower.userId}"
+                if (dedupKey !in remoteKeys && derivedId !in dismissedIds) {
+                    derived.add(
+                        ActivityNotification(
+                            id = derivedId,
+                            recipientUid = currentUserId,
+                            actorUid = follower.userId,
+                            actorName = follower.displayName.ifBlank { "Pulse User" },
+                            actorHandle = follower.username,
+                            actorAvatarBase64 = follower.avatarBase64,
+                            type = ActivityNotificationType.FOLLOW.wireValue,
+                            targetId = follower.userId,
+                            targetSnippet = "",
+                            read = derivedId in localReadIds,
+                            createdAt = follower.updatedAt ?: follower.createdAt,
+                            updatedAt = follower.updatedAt ?: follower.createdAt
+                        )
+                    )
+                }
+            }
+        }
+
+        // Derive story reactions on the current user's active stories.
+        statuses.asSequence()
+            .filter { it.authorId == currentUserId }
+            .forEach { story ->
+                story.reactions.forEach { (reactorUid, emoji) ->
+                    if (reactorUid != currentUserId && emoji.isNotBlank()) {
+                        val dedupKey = "${ActivityNotificationType.STORY_REACTION.wireValue}|$reactorUid|${story.id}"
+                        val derivedId = "${ActivityNotification.DERIVED_PREFIX}story_${story.id}_$reactorUid"
+                        if (dedupKey !in remoteKeys && derivedId !in dismissedIds) {
+                            val actor = profilesById[reactorUid]
+                            derived.add(
+                                ActivityNotification(
+                                    id = derivedId,
+                                    recipientUid = currentUserId,
+                                    actorUid = reactorUid,
+                                    actorName = actor?.displayName?.ifBlank { "Pulse User" } ?: "Pulse User",
+                                    actorHandle = actor?.username.orEmpty(),
+                                    actorAvatarBase64 = actor?.avatarBase64.orEmpty(),
+                                    type = ActivityNotificationType.STORY_REACTION.wireValue,
+                                    targetId = story.id,
+                                    targetSnippet = emoji,
+                                    read = derivedId in localReadIds,
+                                    createdAt = story.updatedAt ?: story.createdAt,
+                                    updatedAt = story.updatedAt ?: story.createdAt
+                                )
+                            )
+                        }
+                    }
+                }
+            }
+
+        (remote.filter { it.id !in dismissedIds } + derived)
+            .distinctBy { it.id }
+            .sortedByDescending { it.createdAt?.toDate()?.time ?: it.updatedAt?.toDate()?.time ?: 0L }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+    val unreadActivityCountState: StateFlow<Int> = activityHighlightsState
+        .map { list -> list.count { !it.read } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), 0)
 
     private val callSessionsFlow: Flow<List<CallSession>> =
         repository.observeActiveCalls(currentUserId)
@@ -2858,7 +2998,10 @@ class PulseGramViewModel(
         }
 
         viewModelScope.launch {
-            repository.toggleLike(post)
+            val shouldEmitHighlight = isLiking && post.authorId != currentUserId &&
+                (now - (postLikeCooldownMap[post.id] ?: 0L) > 8_000L)
+            val actorProfile = if (shouldEmitHighlight) resolveMyPublicProfile() else null
+            repository.toggleLike(post, actorProfile = actorProfile)
                 .onSuccess {
                     if (_olderPosts.value.isNotEmpty()) {
                         _olderPosts.value = _olderPosts.value.map { item ->
@@ -2981,7 +3124,8 @@ class PulseGramViewModel(
 
     fun toggleFollow(targetProfile: PublicProfile) {
         viewModelScope.launch {
-            repository.toggleFollow(targetProfile)
+            val myProf = resolveMyPublicProfile()
+            repository.toggleFollow(targetProfile, actorProfile = myProf)
                 .onSuccess { nowFollowing ->
                     emitToast(
                         if (nowFollowing) "Following @${targetProfile.username}"
@@ -2989,6 +3133,42 @@ class PulseGramViewModel(
                     )
                 }
                 .onFailure { emitToast(it.localizedMessage ?: "Failed to update follow") }
+        }
+    }
+
+    fun markActivityRead(item: ActivityNotification) {
+        if (item.read) return
+        if (item.isDerived) {
+            activityHighlightPrefs.markRead(listOf(item.id))
+        } else {
+            viewModelScope.launch {
+                repository.markNotificationRead(item.id)
+            }
+        }
+    }
+
+    fun markAllActivitiesRead() {
+        val unread = activityHighlightsState.value.filter { !it.read }
+        if (unread.isEmpty()) return
+        val derivedIds = unread.filter { it.isDerived }.map { it.id }
+        val remoteIds = unread.filterNot { it.isDerived }.map { it.id }
+        if (derivedIds.isNotEmpty()) {
+            activityHighlightPrefs.markRead(derivedIds)
+        }
+        if (remoteIds.isNotEmpty()) {
+            viewModelScope.launch {
+                repository.markAllNotificationsRead(remoteIds)
+            }
+        }
+    }
+
+    fun deleteActivityNotification(item: ActivityNotification) {
+        if (item.isDerived) {
+            activityHighlightPrefs.dismiss(item.id)
+        } else {
+            viewModelScope.launch {
+                repository.deleteNotification(item.id)
+            }
         }
     }
 
@@ -3034,8 +3214,13 @@ class PulseGramViewModel(
 
     fun toggleStatusReaction(status: StatusStory, emoji: String) {
         viewModelScope.launch {
-            repository.toggleStatusReaction(status.id, emoji)
-                .onFailure { emitToast(it.localizedMessage ?: "Could not react to status") }
+            val myProf = resolveMyPublicProfile()
+            repository.toggleStatusReaction(
+                statusId = status.id,
+                emoji = emoji,
+                targetAuthorId = status.authorId,
+                actorProfile = myProf
+            ).onFailure { emitToast(it.localizedMessage ?: "Could not react to status") }
         }
     }
 

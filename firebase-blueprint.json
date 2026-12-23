@@ -238,6 +238,25 @@
         "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["authorId", "authorName", "authorHandle", "textStatus", "gradientIndex", "fontStyleIndex", "viewerIds", "viewerNames", "discoverable", "expiresAtMs", "createdAt", "updatedAt"]
+    },
+    "ActivityNotification": {
+      "title": "ActivityNotification",
+      "description": "In-app activity highlight delivered to userId when another user likes, comments, replies, follows, or reacts to a story.",
+      "type": "object",
+      "properties": {
+        "recipientUid": { "type": "string" },
+        "actorUid": { "type": "string" },
+        "actorName": { "type": "string" },
+        "actorHandle": { "type": "string" },
+        "actorAvatarBase64": { "type": "string" },
+        "type": { "type": "string", "enum": ["like", "comment", "reply", "follow", "story_reaction"] },
+        "targetId": { "type": "string" },
+        "targetSnippet": { "type": "string" },
+        "read": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["recipientUid", "actorUid", "actorName", "type", "read", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -252,6 +271,10 @@
     "/users/{userId}/saved_posts/{postId}": {
       "schema": { "$ref": "#/entities/SavedPostRef" },
       "description": "Bookmarked post IDs for userId."
+    },
+    "/users/{userId}/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/ActivityNotification" },
+      "description": "Real-time activity highlights (likes, comments, replies, follows, story reactions) for userId."
     },
     "/public_profiles/{profileId}": {
       "schema": { "$ref": "#/entities/PublicProfile" },

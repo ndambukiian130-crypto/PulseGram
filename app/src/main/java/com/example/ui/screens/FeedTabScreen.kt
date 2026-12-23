@@ -38,8 +38,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Reply
 import androidx.compose.material.icons.automirrored.filled.Send
@@ -107,20 +109,29 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.CustomPhotoFilterStore
 import com.example.data.FeedPost
 import com.example.data.HashtagDiscovery
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.PhotoAdjustments
 import com.example.data.PhotoFilter
 import com.example.data.PostComment
 import com.example.data.PublicProfile
 import com.example.data.StatusStory
+import com.example.data.buildCombinedColorMatrix
+import com.example.data.buildCombinedComposeColorFilter
+import com.example.data.formatFilterBadgeLabel
+import com.example.data.hasActivePhotoEdits
+import com.example.ui.components.ActiveFilterBadgePill
 import com.example.ui.components.DoubleTapHeartBurstOverlay
 import com.example.ui.components.GhostToggleChip
 import com.example.ui.components.HeartBurstEvent
+import com.example.ui.components.PhotoVignetteOverlay
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.QuickHashtagSuggestionRow
+import com.example.ui.components.QuickPhotoFilterStrip
 import com.example.ui.components.StatusStrip
 import com.example.ui.components.TopicCountMode
 import com.example.ui.components.TrendingTopicBar
@@ -161,6 +172,8 @@ fun FeedTabScreen(
     hasMorePosts: Boolean = false,
     isLoadingMorePosts: Boolean = false,
     onLoadMorePosts: () -> Unit = {},
+    unreadActivityCount: Int = 0,
+    onOpenNotifications: () -> Unit = {},
     onRefresh: () -> Unit
 ) {
     val context = LocalContext.current
@@ -295,6 +308,10 @@ fun FeedTabScreen(
                             )
                         }
                     }
+                    NotificationsBellButton(
+                        unreadCount = unreadActivityCount,
+                        onClick = onOpenNotifications
+                    )
                     GhostToggleChip(
                         ghostModeEnabled = ghostModeEnabled,
                         onToggle = onToggleGhostMode
@@ -909,8 +926,9 @@ fun FeedPostCard(
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun CreatePostSheet(
+internal fun CreatePostSheet(
     suggestedTags: List<String> = HashtagDiscovery.STARTER_TAGS,
+    initialPhotoBase64: String? = null,
     onDismiss: () -> Unit,
     onPublish: (caption: String, location: String, imageBase64: String?) -> Unit
 ) {
@@ -918,11 +936,22 @@ private fun CreatePostSheet(
     val scope = rememberCoroutineScope()
     var caption by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
-    var originalBase64 by remember { mutableStateOf<String?>(null) }
-    var filteredBase64 by remember { mutableStateOf<String?>(null) }
+    var originalBase64 by remember { mutableStateOf(initialPhotoBase64) }
+    var bakedBase64 by remember { mutableStateOf(initialPhotoBase64) }
+    var bakedUpToDate by remember { mutableStateOf(true) }
     var appliedFilter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
     var appliedIntensity by remember { mutableFloatStateOf(1f) }
+    var appliedAdjustments by remember { mutableStateOf(PhotoAdjustments.NEUTRAL) }
+    var customFilters by remember { mutableStateOf(CustomPhotoFilterStore.loadAll(context)) }
+    var activeCustomFilterId by remember { mutableStateOf<String?>(null) }
+    var activeCustomFilterName by remember { mutableStateOf<String?>(null) }
     var showFilterEditor by remember { mutableStateOf(false) }
+    var isBakingForPublish by remember { mutableStateOf(false) }
+
+    val hasEdits = hasActivePhotoEdits(appliedFilter, appliedIntensity, appliedAdjustments)
+    val previewColorFilter = remember(appliedFilter, appliedIntensity, appliedAdjustments) {
+        buildCombinedComposeColorFilter(appliedFilter, appliedIntensity, appliedAdjustments)
+    }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
@@ -932,22 +961,29 @@ private fun CreatePostSheet(
                 val compressed = ImageUtils.compressUriToBase64(context, uri, ImagePreset.POST_PHOTO)
                 if (compressed != null) {
                     originalBase64 = compressed
-                    filteredBase64 = compressed
+                    bakedBase64 = compressed
+                    bakedUpToDate = true
                     appliedFilter = PhotoFilter.ORIGINAL
                     appliedIntensity = 1f
+                    appliedAdjustments = PhotoAdjustments.NEUTRAL
+                    activeCustomFilterId = null
+                    activeCustomFilterName = null
                     showFilterEditor = true
                 }
             }
         }
     }
 
+    val sheetState = androidx.compose.material3.rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
         onDismissRequest = onDismiss,
+        sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .imePadding()
                 .padding(horizontal = 16.dp, vertical = 8.dp)
         ) {
@@ -963,48 +999,76 @@ private fun CreatePostSheet(
                     .fillMaxWidth()
                     .height(210.dp)
                     .clip(RoundedCornerShape(14.dp))
-                    .clickable {
-                        if (originalBase64 != null) {
-                            showFilterEditor = true
-                        } else {
-                            picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
-                        }
-                    }
             ) {
-                PulseMediaImage(
-                    imageBase64 = filteredBase64 ?: "",
-                    contentDescription = "Selected post photo",
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize()
-                )
-                if (originalBase64 != null && appliedFilter != PhotoFilter.ORIGINAL) {
-                    Surface(
-                        shape = CircleShape,
-                        color = Color.Black.copy(alpha = 0.6f),
-                        border = BorderStroke(1.dp, Color.White.copy(alpha = 0.28f)),
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable {
+                            if (originalBase64 != null) {
+                                showFilterEditor = true
+                            } else {
+                                picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                            }
+                        }
+                ) {
+                    PulseMediaImage(
+                        imageBase64 = originalBase64 ?: "",
+                        contentDescription = "Selected post photo",
+                        contentScale = ContentScale.Crop,
+                        colorFilter = previewColorFilter,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                    if (originalBase64 != null) {
+                        PhotoVignetteOverlay(
+                            strength = appliedAdjustments.vignette,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+                if (originalBase64 != null && hasEdits) {
+                    ActiveFilterBadgePill(
+                        label = formatFilterBadgeLabel(
+                            appliedFilter,
+                            appliedIntensity,
+                            appliedAdjustments,
+                            activeCustomFilterName
+                        ),
                         modifier = Modifier
                             .align(Alignment.TopStart)
                             .padding(10.dp)
-                    ) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Filled.AutoAwesome,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.primary,
-                                modifier = Modifier.size(13.dp)
-                            )
-                            Text(
-                                text = appliedFilter.label,
-                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
-                                color = Color.White
-                            )
-                        }
-                    }
+                            .testTag("post_active_filter_badge")
+                    )
                 }
+            }
+
+            originalBase64?.let { photo ->
+                Spacer(modifier = Modifier.height(10.dp))
+                QuickPhotoFilterStrip(
+                    sourceBase64 = photo,
+                    selectedFilter = appliedFilter,
+                    selectedCustomFilterId = activeCustomFilterId,
+                    customFilters = customFilters,
+                    darkSurface = false,
+                    testTagPrefix = "create_post",
+                    onSelectFilter = { filter ->
+                        appliedFilter = filter
+                        appliedIntensity = 1f
+                        appliedAdjustments = PhotoAdjustments.NEUTRAL
+                        activeCustomFilterId = null
+                        activeCustomFilterName = null
+                        bakedUpToDate = (filter == PhotoFilter.ORIGINAL)
+                        if (filter == PhotoFilter.ORIGINAL) bakedBase64 = photo
+                    },
+                    onSelectCustomFilter = { saved ->
+                        appliedFilter = saved.baseFilter
+                        appliedIntensity = saved.intensity
+                        appliedAdjustments = saved.adjustments
+                        activeCustomFilterId = saved.id
+                        activeCustomFilterName = saved.name
+                        bakedUpToDate = false
+                    },
+                    onOpenStudio = { showFilterEditor = true }
+                )
             }
 
             Spacer(modifier = Modifier.height(10.dp))
@@ -1043,7 +1107,7 @@ private fun CreatePostSheet(
                         )
                         Spacer(modifier = Modifier.width(6.dp))
                         Text(
-                            text = if (appliedFilter == PhotoFilter.ORIGINAL) "Add Filter" else "Edit Filter",
+                            text = if (!hasEdits) "Add Filter" else "Edit Filter",
                             maxLines = 1
                         )
                     }
@@ -1084,15 +1148,37 @@ private fun CreatePostSheet(
             )
             Spacer(modifier = Modifier.height(14.dp))
             Button(
-                onClick = { onPublish(caption, location, filteredBase64) },
-                enabled = !filteredBase64.isNullOrBlank(),
+                onClick = {
+                    val src = originalBase64 ?: return@Button
+                    if (isBakingForPublish) return@Button
+                    if (!hasEdits) {
+                        onPublish(caption, location, src)
+                    } else if (bakedUpToDate && !bakedBase64.isNullOrBlank()) {
+                        onPublish(caption, location, bakedBase64)
+                    } else {
+                        isBakingForPublish = true
+                        scope.launch {
+                            val baked = ImageUtils.applyColorMatrixAndVignetteToBase64(
+                                sourceBase64 = src,
+                                matrixValues = buildCombinedColorMatrix(appliedFilter, appliedIntensity, appliedAdjustments),
+                                vignetteStrength = appliedAdjustments.vignette,
+                                preset = ImagePreset.POST_PHOTO
+                            ) ?: src
+                            bakedBase64 = baked
+                            bakedUpToDate = true
+                            isBakingForPublish = false
+                            onPublish(caption, location, baked)
+                        }
+                    }
+                },
+                enabled = !originalBase64.isNullOrBlank() && !isBakingForPublish,
                 shape = RoundedCornerShape(14.dp),
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(50.dp)
                     .testTag("publish_post_button")
             ) {
-                Text("Share Post", fontWeight = FontWeight.Bold)
+                Text(if (isBakingForPublish) "Applying Filter..." else "Share Post", fontWeight = FontWeight.Bold)
             }
             Spacer(modifier = Modifier.height(20.dp))
         }
@@ -1104,11 +1190,21 @@ private fun CreatePostSheet(
             sourceBase64 = sourceForFilter,
             initialFilter = appliedFilter,
             initialIntensity = appliedIntensity,
+            initialAdjustments = appliedAdjustments,
+            initialCustomFilterName = activeCustomFilterName,
+            preset = ImagePreset.POST_PHOTO,
+            previewAspectRatio = 4f / 5f,
+            title = stringResource(R.string.photo_studio_title),
             onCancel = { showFilterEditor = false },
-            onApplyFilter = { nextBase64, filter, intensity ->
-                filteredBase64 = nextBase64
+            onCustomFiltersChanged = { customFilters = it },
+            onApplyFilter = { nextBase64, filter, intensity, adjustments, customName ->
+                bakedBase64 = nextBase64
+                bakedUpToDate = true
                 appliedFilter = filter
                 appliedIntensity = intensity
+                appliedAdjustments = adjustments
+                activeCustomFilterName = customName
+                activeCustomFilterId = customFilters.firstOrNull { it.name == customName }?.id
                 showFilterEditor = false
             }
         )

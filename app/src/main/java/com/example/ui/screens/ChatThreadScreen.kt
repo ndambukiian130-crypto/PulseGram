@@ -996,7 +996,8 @@ fun ChatThreadScreen(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .background(MaterialTheme.colorScheme.surfaceContainer)
-                                .padding(horizontal = 14.dp, vertical = 8.dp),
+                                .padding(horizontal = 14.dp, vertical = 8.dp)
+                                .testTag("reply_banner"),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Box(
@@ -1750,44 +1751,49 @@ fun ChatThreadScreen(
                                 }
                             )
                         } else {
-                            MessageBubble(
-                                message = msg,
-                                currentUserId = currentUserId,
-                                isMe = msg.senderId == currentUserId,
-                                isGroup = chat.groupChat,
-                                isStarred = currentUserId in msg.starredBy,
-                                nowMs = nowMs,
-                                senderDisplayName = senderDisplayName,
-                                senderAvatarBase64 = senderProfile?.avatarBase64 ?: "",
-                                forceSentOnly = ghostModeEnabled,
-                                isLastOutgoing = msg.id == lastOutgoingMessageId && chatPending.isEmpty(),
-                                showQuickReactStrip = msg.id == lastNonDeletedMessageId && searchQuery.isBlank() && chatPending.isEmpty(),
-                                isSearchHighlighted = msg.id == highlightedMessageId,
-                                outgoingBubbleColor = customOutgoingBubble,
-                                accentColor = chatAccent,
-                                playbackState = playbackState,
-                                animatedIds = animatedMessageIds,
-                                modifier = itemAnimModifier,
-                                onToggleVoicePlayback = { onToggleVoicePlayback(msg) },
-                                onSeekVoicePlayback = { fraction -> onSeekVoicePlayback(msg, fraction) },
-                                onCycleVoiceSpeed = onCycleVoiceSpeed,
-                                onCycleVoiceFilter = onCycleVoiceFilter,
-                                onToggleReaction = { emoji -> onToggleReaction(msg, emoji) },
-                                onOpenReactionPicker = { selectedMessageForActions = msg },
-                                onLongOrTapActions = { selectedMessageForActions = msg },
-                                onImageClick = { lightboxMessage = msg },
-                                onOpenLocationMap = { viewerLocationMessageId = msg.id },
-                                onStopLiveLocation = { onStopLiveLocation(chat.id, msg.id) },
-                                onFileClick = {
-                                    FileAttachmentUtils.openOrShareFileMessage(context, msg)
-                                        .onFailure { onToast(it.localizedMessage ?: "Unable to open attachment") }
-                                },
-                                onSenderAvatarClick = {
-                                    if (msg.senderId != currentUserId) {
-                                        senderProfile?.let(onOpenUserProfile)
+                            com.example.ui.components.SwipeToReplyContainer(
+                                enabled = !msg.deleted,
+                                onReply = { replyTarget = msg },
+                                modifier = itemAnimModifier.testTag("swipe_reply_${msg.id}")
+                            ) {
+                                MessageBubble(
+                                    message = msg,
+                                    currentUserId = currentUserId,
+                                    isMe = msg.senderId == currentUserId,
+                                    isGroup = chat.groupChat,
+                                    isStarred = currentUserId in msg.starredBy,
+                                    nowMs = nowMs,
+                                    senderDisplayName = senderDisplayName,
+                                    senderAvatarBase64 = senderProfile?.avatarBase64 ?: "",
+                                    forceSentOnly = ghostModeEnabled,
+                                    isLastOutgoing = msg.id == lastOutgoingMessageId && chatPending.isEmpty(),
+                                    showQuickReactStrip = msg.id == lastNonDeletedMessageId && searchQuery.isBlank() && chatPending.isEmpty(),
+                                    isSearchHighlighted = msg.id == highlightedMessageId,
+                                    outgoingBubbleColor = customOutgoingBubble,
+                                    accentColor = chatAccent,
+                                    playbackState = playbackState,
+                                    animatedIds = animatedMessageIds,
+                                    onToggleVoicePlayback = { onToggleVoicePlayback(msg) },
+                                    onSeekVoicePlayback = { fraction -> onSeekVoicePlayback(msg, fraction) },
+                                    onCycleVoiceSpeed = onCycleVoiceSpeed,
+                                    onCycleVoiceFilter = onCycleVoiceFilter,
+                                    onToggleReaction = { emoji -> onToggleReaction(msg, emoji) },
+                                    onOpenReactionPicker = { selectedMessageForActions = msg },
+                                    onLongOrTapActions = { selectedMessageForActions = msg },
+                                    onImageClick = { lightboxMessage = msg },
+                                    onOpenLocationMap = { viewerLocationMessageId = msg.id },
+                                    onStopLiveLocation = { onStopLiveLocation(chat.id, msg.id) },
+                                    onFileClick = {
+                                        FileAttachmentUtils.openOrShareFileMessage(context, msg)
+                                            .onFailure { onToast(it.localizedMessage ?: "Unable to open attachment") }
+                                    },
+                                    onSenderAvatarClick = {
+                                        if (msg.senderId != currentUserId) {
+                                            senderProfile?.let(onOpenUserProfile)
+                                        }
                                     }
-                                }
-                            )
+                                )
+                            }
                         }
                     }
 

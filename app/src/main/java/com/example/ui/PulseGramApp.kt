@@ -291,6 +291,8 @@ private fun PulseGramMainHost(
     val customTags by viewModel.customTagsState.collectAsStateWithLifecycle()
     val chatTagIds by viewModel.chatTagIdsState.collectAsStateWithLifecycle()
     val chatThemes by viewModel.chatThemesState.collectAsStateWithLifecycle()
+    val activityHighlights by viewModel.activityHighlightsState.collectAsStateWithLifecycle()
+    val unreadActivityCount by viewModel.unreadActivityCountState.collectAsStateWithLifecycle()
 
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -389,6 +391,7 @@ private fun PulseGramMainHost(
 
     var currentTab by rememberSaveable { mutableStateOf(PulseTab.CHATS) }
     var showCreateStatusModal by remember { mutableStateOf(false) }
+    var showNotificationsScreen by rememberSaveable { mutableStateOf(false) }
     var viewerAuthorId by remember { mutableStateOf<String?>(null) }
     var inspectedUserProfile by remember { mutableStateOf<PublicProfile?>(null) }
     var inspectedPost by remember { mutableStateOf<FeedPost?>(null) }
@@ -768,6 +771,8 @@ private fun PulseGramMainHost(
                                             },
                                             onAddStatusClick = { showCreateStatusModal = true },
                                             onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId },
+                                            unreadActivityCount = unreadActivityCount,
+                                            onOpenNotifications = { showNotificationsScreen = true },
                                             onRefresh = { viewModel.refreshData() }
                                         )
 
@@ -825,6 +830,8 @@ private fun PulseGramMainHost(
                                             hasMorePosts = hasMorePosts,
                                             isLoadingMorePosts = isLoadingMorePosts,
                                             onLoadMorePosts = { viewModel.loadMorePosts() },
+                                            unreadActivityCount = unreadActivityCount,
+                                            onOpenNotifications = { showNotificationsScreen = true },
                                             onRefresh = { viewModel.refreshData() }
                                         )
 
@@ -1139,6 +1146,70 @@ private fun PulseGramMainHost(
                 onToggleSpeaker = { viewModel.toggleCallSpeaker() },
                 onToggleCamera = { viewModel.toggleCallCamera() },
                 onSwitchCamera = { viewModel.switchCallCamera() }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = showNotificationsScreen && openChat == null && activeCall == null,
+            enter = slideInVertically { it / 6 } + fadeIn(),
+            exit = slideOutVertically { it / 6 } + fadeOut(),
+            modifier = Modifier.fillMaxSize()
+        ) {
+            com.example.ui.screens.NotificationsScreen(
+                notifications = activityHighlights,
+                posts = posts,
+                directory = directory,
+                followingIds = followingIds,
+                onBack = { showNotificationsScreen = false },
+                onMarkRead = { viewModel.markActivityRead(it) },
+                onMarkAllRead = { viewModel.markAllActivitiesRead() },
+                onDelete = { viewModel.deleteActivityNotification(it) },
+                onToggleFollow = { profile -> viewModel.toggleFollow(profile) },
+                onOpenNotification = { item ->
+                    when (item.notificationType) {
+                        com.example.data.ActivityNotificationType.FOLLOW -> {
+                            val profile = directory.firstOrNull { it.userId == item.actorUid }
+                                ?: com.example.data.PublicProfile(
+                                    userId = item.actorUid,
+                                    displayName = item.actorName.ifBlank { "Pulse User" },
+                                    username = item.actorHandle,
+                                    avatarBase64 = item.actorAvatarBase64
+                                )
+                            inspectedUserProfile = profile
+                        }
+                        com.example.data.ActivityNotificationType.COMMENT,
+                        com.example.data.ActivityNotificationType.REPLY -> {
+                            val post = posts.firstOrNull { it.id == item.targetId }
+                                ?: savedPosts.firstOrNull { it.id == item.targetId }
+                            if (post != null) {
+                                showNotificationsScreen = false
+                                sharedCommentsPost = post
+                                viewModel.openComments(post.id)
+                            } else {
+                                viewModel.emitToast("Post is no longer available")
+                            }
+                        }
+                        com.example.data.ActivityNotificationType.LIKE -> {
+                            val post = posts.firstOrNull { it.id == item.targetId }
+                                ?: savedPosts.firstOrNull { it.id == item.targetId }
+                            if (post != null) {
+                                showNotificationsScreen = false
+                                inspectedPost = post
+                            } else {
+                                viewModel.emitToast("Post is no longer available")
+                            }
+                        }
+                        com.example.data.ActivityNotificationType.STORY_REACTION -> {
+                            val matchingStory = statuses.firstOrNull { it.id == item.targetId }
+                            if (matchingStory != null) {
+                                showNotificationsScreen = false
+                                viewerAuthorId = matchingStory.authorId
+                            } else {
+                                viewModel.emitToast("Story has expired")
+                            }
+                        }
+                    }
+                }
             )
         }
     }

@@ -27,6 +27,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -54,6 +55,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddReaction
+import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BarChart
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
@@ -110,6 +112,7 @@ import kotlin.math.abs
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
@@ -121,15 +124,26 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.R
+import com.example.data.CustomPhotoFilterStore
 import com.example.data.HashtagDiscovery
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.PhotoAdjustments
+import com.example.data.PhotoFilter
 import com.example.data.PublicProfile
 import com.example.data.StatusStory
+import com.example.data.buildCombinedColorMatrix
+import com.example.data.buildCombinedComposeColorFilter
+import com.example.data.formatFilterBadgeLabel
+import com.example.data.hasActivePhotoEdits
+import com.example.ui.components.ActiveFilterBadgePill
 import com.example.ui.components.GhostToggleChip
+import com.example.ui.components.PhotoVignetteOverlay
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.QuickHashtagSuggestionRow
+import com.example.ui.components.QuickPhotoFilterStrip
 import com.example.ui.components.StoryRingState
 import com.example.ui.components.TopicCountMode
 import com.example.ui.components.TrendingTopicBar
@@ -601,6 +615,7 @@ private fun StatusAuthorRow(
 @Composable
 fun CreateStatusModal(
     suggestedTags: List<String> = HashtagDiscovery.STARTER_TAGS,
+    initialPhotoBase64: String? = null,
     onDismiss: () -> Unit,
     onPublish: (
         textStatus: Boolean,
@@ -615,22 +630,48 @@ fun CreateStatusModal(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var isTextMode by remember { mutableStateOf(true) }
+    var isTextMode by remember { mutableStateOf(initialPhotoBase64.isNullOrBlank()) }
     var textContent by remember { mutableStateOf("") }
     var gradientIdx by remember { mutableIntStateOf(1) }
     var fontIdx by remember { mutableIntStateOf(0) }
-    var photoBase64 by remember { mutableStateOf<String?>(null) }
+    var originalPhotoBase64 by remember { mutableStateOf(initialPhotoBase64) }
+    var bakedPhotoBase64 by remember { mutableStateOf(initialPhotoBase64) }
+    var bakedUpToDate by remember { mutableStateOf(true) }
+    var appliedFilter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
+    var appliedIntensity by remember { mutableFloatStateOf(1f) }
+    var appliedAdjustments by remember { mutableStateOf(PhotoAdjustments.NEUTRAL) }
+    var customFilters by remember { mutableStateOf(CustomPhotoFilterStore.loadAll(context)) }
+    var activeCustomFilterId by remember { mutableStateOf<String?>(null) }
+    var activeCustomFilterName by remember { mutableStateOf<String?>(null) }
+    var showFilterEditor by remember { mutableStateOf(false) }
+    var isBakingForPublish by remember { mutableStateOf(false) }
     var photoCaption by remember { mutableStateOf("") }
     var showPollEditor by remember { mutableStateOf(false) }
     var pollQuestion by remember { mutableStateOf("") }
     val pollOptions = remember { mutableStateListOf("", "") }
+
+    val hasPhotoEdits = hasActivePhotoEdits(appliedFilter, appliedIntensity, appliedAdjustments)
+    val previewColorFilter = remember(appliedFilter, appliedIntensity, appliedAdjustments) {
+        buildCombinedComposeColorFilter(appliedFilter, appliedIntensity, appliedAdjustments)
+    }
 
     val picker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.PickVisualMedia()
     ) { uri ->
         if (uri != null) {
             scope.launch {
-                photoBase64 = ImageUtils.compressUriToBase64(context, uri, ImagePreset.STATUS_PHOTO)
+                val compressed = ImageUtils.compressUriToBase64(context, uri, ImagePreset.STATUS_PHOTO)
+                if (compressed != null) {
+                    originalPhotoBase64 = compressed
+                    bakedPhotoBase64 = compressed
+                    bakedUpToDate = true
+                    appliedFilter = PhotoFilter.ORIGINAL
+                    appliedIntensity = 1f
+                    appliedAdjustments = PhotoAdjustments.NEUTRAL
+                    activeCustomFilterId = null
+                    activeCustomFilterName = null
+                    isTextMode = false
+                }
             }
         }
     }
@@ -650,13 +691,32 @@ fun CreateStatusModal(
                 .navigationBarsPadding()
                 .imePadding()
         ) {
-            if (!isTextMode && !photoBase64.isNullOrBlank()) {
+            if (!isTextMode && !originalPhotoBase64.isNullOrBlank()) {
                 PulseMediaImage(
-                    imageBase64 = photoBase64 ?: "",
+                    imageBase64 = originalPhotoBase64 ?: "",
                     contentDescription = "Selected photo status",
                     contentScale = ContentScale.Fit,
+                    colorFilter = previewColorFilter,
                     modifier = Modifier.fillMaxSize()
                 )
+                PhotoVignetteOverlay(
+                    strength = appliedAdjustments.vignette,
+                    modifier = Modifier.fillMaxSize()
+                )
+                if (hasPhotoEdits) {
+                    ActiveFilterBadgePill(
+                        label = formatFilterBadgeLabel(
+                            appliedFilter,
+                            appliedIntensity,
+                            appliedAdjustments,
+                            activeCustomFilterName
+                        ),
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 72.dp)
+                            .testTag("story_active_filter_badge")
+                    )
+                }
             }
 
             Row(
@@ -681,7 +741,7 @@ fun CreateStatusModal(
                         selected = !isTextMode,
                         onClick = {
                             isTextMode = false
-                            if (photoBase64 == null) {
+                            if (originalPhotoBase64 == null) {
                                 picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                             }
                         },
@@ -769,7 +829,7 @@ fun CreateStatusModal(
                         }
                     }
                 }
-            } else if (photoBase64 == null) {
+            } else if (originalPhotoBase64 == null) {
                 Column(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(16.dp),
@@ -888,6 +948,35 @@ fun CreateStatusModal(
                     }
                     Spacer(modifier = Modifier.height(10.dp))
                 } else {
+                    originalPhotoBase64?.let { photo ->
+                        QuickPhotoFilterStrip(
+                            sourceBase64 = photo,
+                            selectedFilter = appliedFilter,
+                            selectedCustomFilterId = activeCustomFilterId,
+                            customFilters = customFilters,
+                            darkSurface = true,
+                            testTagPrefix = "create_story",
+                            onSelectFilter = { filter ->
+                                appliedFilter = filter
+                                appliedIntensity = 1f
+                                appliedAdjustments = PhotoAdjustments.NEUTRAL
+                                activeCustomFilterId = null
+                                activeCustomFilterName = null
+                                bakedUpToDate = (filter == PhotoFilter.ORIGINAL)
+                                if (filter == PhotoFilter.ORIGINAL) bakedPhotoBase64 = photo
+                            },
+                            onSelectCustomFilter = { saved ->
+                                appliedFilter = saved.baseFilter
+                                appliedIntensity = saved.intensity
+                                appliedAdjustments = saved.adjustments
+                                activeCustomFilterId = saved.id
+                                activeCustomFilterName = saved.name
+                                bakedUpToDate = false
+                            },
+                            onOpenStudio = { showFilterEditor = true },
+                            modifier = Modifier.padding(bottom = 10.dp)
+                        )
+                    }
                     OutlinedTextField(
                         value = photoCaption,
                         onValueChange = { photoCaption = it },
@@ -923,9 +1012,10 @@ fun CreateStatusModal(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
                         .padding(bottom = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Start
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Surface(
                         shape = CircleShape,
@@ -944,7 +1034,7 @@ fun CreateStatusModal(
                         Row(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
                         ) {
                             Icon(
                                 imageVector = Icons.Filled.Poll,
@@ -953,11 +1043,74 @@ fun CreateStatusModal(
                                 modifier = Modifier.size(18.dp)
                             )
                             Text(
-                                text = if (showPollEditor) "Poll Sticker On" else "Add Poll Sticker",
+                                text = if (showPollEditor) "Poll On" else "Add Poll",
                                 color = Color.White,
                                 style = MaterialTheme.typography.labelLarge,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1
                             )
+                        }
+                    }
+                    if (!isTextMode && !originalPhotoBase64.isNullOrBlank()) {
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .clickable { showFilterEditor = true }
+                                .testTag("story_open_studio_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 13.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.filter_add_or_edit_studio),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
+                                .clickable {
+                                    picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+                                }
+                                .testTag("story_change_photo_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Image,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.filter_change_photo),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
                         }
                     }
                 }
@@ -967,21 +1120,46 @@ fun CreateStatusModal(
                 val hasPrimaryContent = if (isTextMode) {
                     textContent.isNotBlank() || (showPollEditor && isPollValid)
                 } else {
-                    !photoBase64.isNullOrBlank()
+                    !originalPhotoBase64.isNullOrBlank()
                 }
-                val canPublish = hasPrimaryContent && isPollValid
+                val canPublish = hasPrimaryContent && isPollValid && !isBakingForPublish
                 Button(
                     onClick = {
-                        onPublish(
-                            isTextMode,
-                            textContent,
-                            gradientIdx,
-                            fontIdx,
-                            photoBase64,
-                            photoCaption,
-                            if (showPollEditor && isPollValid) pollQuestion.trim() else "",
-                            if (showPollEditor && isPollValid) cleanPollOptions else emptyList()
-                        )
+                        val finalPollQ = if (showPollEditor && isPollValid) pollQuestion.trim() else ""
+                        val finalPollOpts = if (showPollEditor && isPollValid) cleanPollOptions else emptyList()
+                        if (isTextMode || originalPhotoBase64.isNullOrBlank()) {
+                            onPublish(
+                                isTextMode,
+                                textContent,
+                                gradientIdx,
+                                fontIdx,
+                                originalPhotoBase64,
+                                photoCaption,
+                                finalPollQ,
+                                finalPollOpts
+                            )
+                        } else {
+                            val src = originalPhotoBase64 ?: return@Button
+                            if (!hasPhotoEdits) {
+                                onPublish(false, textContent, gradientIdx, fontIdx, src, photoCaption, finalPollQ, finalPollOpts)
+                            } else if (bakedUpToDate && !bakedPhotoBase64.isNullOrBlank()) {
+                                onPublish(false, textContent, gradientIdx, fontIdx, bakedPhotoBase64, photoCaption, finalPollQ, finalPollOpts)
+                            } else {
+                                isBakingForPublish = true
+                                scope.launch {
+                                    val baked = ImageUtils.applyColorMatrixAndVignetteToBase64(
+                                        sourceBase64 = src,
+                                        matrixValues = buildCombinedColorMatrix(appliedFilter, appliedIntensity, appliedAdjustments),
+                                        vignetteStrength = appliedAdjustments.vignette,
+                                        preset = ImagePreset.STATUS_PHOTO
+                                    ) ?: src
+                                    bakedPhotoBase64 = baked
+                                    bakedUpToDate = true
+                                    isBakingForPublish = false
+                                    onPublish(false, textContent, gradientIdx, fontIdx, baked, photoCaption, finalPollQ, finalPollOpts)
+                                }
+                            }
+                        }
                     },
                     enabled = canPublish,
                     shape = RoundedCornerShape(14.dp),
@@ -990,10 +1168,39 @@ fun CreateStatusModal(
                         .height(50.dp)
                         .testTag("publish_status_button")
                 ) {
-                    Text("Share Status", fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (isBakingForPublish) "Applying Filter..." else "Share Status",
+                        fontWeight = FontWeight.Bold
+                    )
                 }
             }
         }
+    }
+
+    val studioSource = originalPhotoBase64
+    if (showFilterEditor && !isTextMode && studioSource != null) {
+        PhotoFilterEditorScreen(
+            sourceBase64 = studioSource,
+            initialFilter = appliedFilter,
+            initialIntensity = appliedIntensity,
+            initialAdjustments = appliedAdjustments,
+            initialCustomFilterName = activeCustomFilterName,
+            preset = ImagePreset.STATUS_PHOTO,
+            previewAspectRatio = 9f / 16f,
+            title = stringResource(R.string.story_studio_title),
+            onCancel = { showFilterEditor = false },
+            onCustomFiltersChanged = { customFilters = it },
+            onApplyFilter = { nextBase64, filter, intensity, adjustments, customName ->
+                bakedPhotoBase64 = nextBase64
+                bakedUpToDate = true
+                appliedFilter = filter
+                appliedIntensity = intensity
+                appliedAdjustments = adjustments
+                activeCustomFilterName = customName
+                activeCustomFilterId = customFilters.firstOrNull { it.name == customName }?.id
+                showFilterEditor = false
+            }
+        )
     }
 }
 
