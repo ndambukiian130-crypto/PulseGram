@@ -100,6 +100,10 @@ import com.example.data.MessageSearchHit
 import com.example.data.PublicProfile
 import com.example.data.SearchContentFilter
 import com.example.data.StatusStory
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.ui.res.stringResource
+import com.example.R
+import com.example.ui.UsernameSearchState
 import com.example.ui.components.GhostToggleChip
 import com.example.ui.components.MessageStatusCheckmarks
 import com.example.ui.components.PulseAvatar
@@ -141,6 +145,9 @@ fun ChatsTabScreen(
     onCreateGroupChat: (groupName: String, members: List<PublicProfile>, groupAvatarBase64: String?, onDone: () -> Unit) -> Unit,
     onAddStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit,
+    usernameSearchState: UsernameSearchState = UsernameSearchState.Idle,
+    onSearchUsername: (String) -> Unit = {},
+    onClearUsernameSearch: () -> Unit = {},
     unreadActivityCount: Int = 0,
     onOpenNotifications: () -> Unit = {},
     onRefresh: () -> Unit
@@ -958,32 +965,145 @@ fun ChatsTabScreen(
                     }
 
                     Spacer(modifier = Modifier.height(12.dp))
-                    OutlinedTextField(
-                        value = userQuery,
-                        onValueChange = { userQuery = it },
-                        placeholder = { Text("Search name, @username, or email...") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = userQuery,
+                            onValueChange = {
+                                userQuery = it
+                                if (it.isBlank()) onClearUsernameSearch()
+                            },
+                            placeholder = { Text(stringResource(R.string.privacy_search_placeholder)) },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    focusManager.clearFocus()
+                                    if (userQuery.isNotBlank()) onSearchUsername(userQuery)
+                                }
+                            ),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("new_chat_username_input")
+                        )
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                if (userQuery.isNotBlank()) onSearchUsername(userQuery)
+                            },
+                            enabled = userQuery.isNotBlank(),
+                            shape = RoundedCornerShape(12.dp),
+                            modifier = Modifier
+                                .height(52.dp)
+                                .testTag("new_chat_username_search_button")
+                        ) {
+                            Text(stringResource(R.string.privacy_search_button))
+                        }
+                    }
                     Spacer(modifier = Modifier.height(10.dp))
+
+                    when (usernameSearchState) {
+                        is UsernameSearchState.Searching -> {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.padding(vertical = 8.dp)
+                            ) {
+                                CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp)
+                                Text(
+                                    text = "Searching @${userQuery.trim().removePrefix("@")}...",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        is UsernameSearchState.Found -> {
+                            val found = usernameSearchState.profile
+                            Surface(
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.5f),
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f)),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(bottom = 8.dp)
+                                    .clickable {
+                                        showNewChatSheet = false
+                                        onClearUsernameSearch()
+                                        onStartDirectChat(found)
+                                    }
+                                    .testTag("new_chat_found_user_${found.userId}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    PulseAvatar(
+                                        name = found.displayName,
+                                        colorSeed = found.userId,
+                                        avatarBase64 = found.avatarBase64,
+                                        size = 44.dp
+                                    )
+                                    Spacer(modifier = Modifier.width(12.dp))
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = found.displayName,
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onSurface
+                                        )
+                                        Text(
+                                            text = "@${found.username}",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.primary
+                                        )
+                                    }
+                                    Text(
+                                        text = "Start Chat",
+                                        style = MaterialTheme.typography.labelLarge,
+                                        color = MaterialTheme.colorScheme.primary,
+                                        fontWeight = FontWeight.SemiBold
+                                    )
+                                }
+                            }
+                        }
+                        is UsernameSearchState.NotFound -> {
+                            Text(
+                                text = stringResource(R.string.privacy_search_empty, usernameSearchState.query),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        }
+                        is UsernameSearchState.Error -> {
+                            Text(
+                                text = usernameSearchState.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(vertical = 6.dp)
+                            )
+                        }
+                        UsernameSearchState.Idle -> Unit
+                    }
 
                     if (filteredDirectory.isEmpty()) {
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(vertical = 28.dp),
+                                .padding(vertical = 24.dp),
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
                             Text(
-                                text = if (directory.isEmpty()) "No other users registered yet" else "No matching users",
+                                text = if (directory.isEmpty()) "No connected contacts yet" else "No matching contacts",
                                 style = MaterialTheme.typography.titleSmall,
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Invite friends to join PulseGram with their Google account.",
+                                text = stringResource(R.string.privacy_no_contacts_chat),
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center

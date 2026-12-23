@@ -23,10 +23,13 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Chat
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.PeopleOutline
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
@@ -55,15 +58,20 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.example.R
 import com.example.data.FeedPost
-import com.example.data.ImageUtils
+import com.example.data.PostVisibility
 import com.example.data.PublicProfile
+import com.example.ui.UsernameSearchState
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 
@@ -76,11 +84,15 @@ fun ExploreTabScreen(
     savedPostIds: Set<String>,
     currentUserId: String,
     ghostModeEnabled: Boolean,
+    usernameSearchState: UsernameSearchState = UsernameSearchState.Idle,
+    onSearchUsername: (String) -> Unit = {},
+    onClearUsernameSearch: () -> Unit = {},
     onToggleFollow: (PublicProfile) -> Unit,
     onMessageUser: (PublicProfile) -> Unit,
     onToggleLike: (FeedPost) -> Unit,
     onToggleSave: (FeedPost, Boolean) -> Unit,
     onDeletePost: (String) -> Unit,
+    onUpdatePostVisibility: (FeedPost, PostVisibility) -> Unit = { _, _ -> },
     onOpenUserProfile: (PublicProfile) -> Unit = {},
     onOpenComments: (FeedPost) -> Unit = {},
     hasMorePosts: Boolean = false,
@@ -88,6 +100,7 @@ fun ExploreTabScreen(
     onLoadMorePosts: () -> Unit = {}
 ) {
     val context = LocalContext.current
+    val focusManager = LocalFocusManager.current
     val listState = rememberLazyListState()
     var searchQuery by remember { mutableStateOf("") }
     var selectedPost by remember { mutableStateOf<FeedPost?>(null) }
@@ -99,25 +112,17 @@ fun ExploreTabScreen(
         }
     }
 
-    val emailQueryHash = remember(searchQuery) {
-        val trimmed = searchQuery.trim()
-        if (trimmed.contains("@") && trimmed.contains(".")) ImageUtils.sha256Hex(trimmed) else ""
+    val followingUsers = remember(directory, followingIds, currentUserId) {
+        directory.filter { it.userId in followingIds && it.userId != currentUserId }
     }
 
-    val filteredUsers = remember(directory, searchQuery, emailQueryHash) {
-        val q = searchQuery.trim().removePrefix("@").lowercase()
-        directory.filter {
-            q.isEmpty() ||
-                it.displayName.lowercase().contains(q) ||
-                it.username.lowercase().contains(q) ||
-                it.bio.lowercase().contains(q) ||
-                (emailQueryHash.isNotEmpty() && it.emailHash == emailQueryHash)
-        }
+    val publicPosts = remember(posts) {
+        posts.filter { it.postVisibility == PostVisibility.PUBLIC }
     }
 
-    val filteredPosts = remember(posts, searchQuery) {
+    val filteredPosts = remember(publicPosts, searchQuery) {
         val q = searchQuery.trim().removePrefix("@").lowercase()
-        posts.filter {
+        publicPosts.filter {
             q.isEmpty() ||
                 it.caption.lowercase().contains(q) ||
                 it.authorName.lowercase().contains(q) ||
@@ -194,97 +199,211 @@ fun ExploreTabScreen(
                     }
 
                     Spacer(modifier = Modifier.height(10.dp))
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text("Search @username, name, or email...") },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search") },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = {
+                                searchQuery = it
+                                if (it.isBlank()) onClearUsernameSearch()
+                            },
+                            placeholder = { Text(stringResource(R.string.privacy_search_placeholder)) },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = "Search username") },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = {
+                                        searchQuery = ""
+                                        onClearUsernameSearch()
+                                    }) {
+                                        Icon(Icons.Filled.Close, contentDescription = "Clear search")
+                                    }
                                 }
-                            }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("explore_search_input")
-                    )
+                            },
+                            singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    focusManager.clearFocus()
+                                    if (searchQuery.isNotBlank()) onSearchUsername(searchQuery)
+                                }
+                            ),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainer,
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.5f)
+                            ),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("explore_search_input")
+                        )
+                        Button(
+                            onClick = {
+                                focusManager.clearFocus()
+                                if (searchQuery.isNotBlank()) onSearchUsername(searchQuery)
+                            },
+                            enabled = searchQuery.isNotBlank(),
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier
+                                .defaultMinSize(minHeight = 52.dp)
+                                .testTag("explore_username_search_button")
+                        ) {
+                            Text(stringResource(R.string.privacy_search_button))
+                        }
+                    }
                 }
             }
 
             item(key = "people_section_title") {
                 Text(
-                    text = "PEOPLE DIRECTORY (${filteredUsers.size})",
+                    text = stringResource(R.string.privacy_search_title).uppercase(),
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.padding(horizontal = 16.dp, vertical = 6.dp)
                 )
             }
 
-            if (filteredUsers.isEmpty()) {
-                item(key = "empty_people") {
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 16.dp, vertical = 8.dp)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(20.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally
+            item(key = "username_search_result") {
+                when (usernameSearchState) {
+                    UsernameSearchState.Idle -> {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .testTag("explore_privacy_idle_card")
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.PeopleOutline,
-                                contentDescription = null,
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.size(36.dp)
-                            )
-                            Spacer(modifier = Modifier.height(8.dp))
-                            Text(
-                                text = if (directory.isEmpty()) "No other users have joined yet" else "No matching users",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Spacer(modifier = Modifier.height(4.dp))
-                            Text(
-                                text = "Share your invite link so friends can sign in and connect with you in real time.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = { shareInviteLink() },
-                                shape = RoundedCornerShape(12.dp)
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
                             ) {
-                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Invite Friends")
+                                Icon(
+                                    imageVector = Icons.Filled.Lock,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(30.dp)
+                                )
+                                Spacer(modifier = Modifier.height(8.dp))
+                                Text(
+                                    text = stringResource(R.string.privacy_search_subtitle),
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    textAlign = TextAlign.Center
+                                )
+                                Spacer(modifier = Modifier.height(12.dp))
+                                OutlinedButton(
+                                    onClick = { shareInviteLink() },
+                                    shape = RoundedCornerShape(12.dp),
+                                    modifier = Modifier.defaultMinSize(minHeight = 48.dp)
+                                ) {
+                                    Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(stringResource(R.string.privacy_share_username))
+                                }
                             }
                         }
                     }
+
+                    is UsernameSearchState.Searching -> {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 18.dp)
+                                .testTag("explore_username_searching"),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            CircularProgressIndicator(
+                                modifier = Modifier.size(24.dp),
+                                strokeWidth = 2.dp,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+
+                    is UsernameSearchState.Found -> {
+                        val found = usernameSearchState.profile
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                        ) {
+                            UserDirectoryCard(
+                                user = found,
+                                isFollowing = found.userId in followingIds,
+                                showOnline = !ghostModeEnabled && !found.ghostMode && found.online,
+                                onCardClick = { onOpenUserProfile(found) },
+                                onToggleFollow = { onToggleFollow(found) },
+                                onMessageClick = { onMessageUser(found) }
+                            )
+                        }
+                    }
+
+                    is UsernameSearchState.NotFound -> {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = MaterialTheme.colorScheme.surface,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 6.dp)
+                                .testTag("explore_username_not_found")
+                        ) {
+                            Column(
+                                modifier = Modifier.padding(18.dp),
+                                horizontalAlignment = Alignment.CenterHorizontally
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.PeopleOutline,
+                                    contentDescription = null,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(28.dp)
+                                )
+                                Spacer(modifier = Modifier.height(6.dp))
+                                Text(
+                                    text = stringResource(R.string.privacy_search_empty, usernameSearchState.query),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    textAlign = TextAlign.Center
+                                )
+                            }
+                        }
+                    }
+
+                    is UsernameSearchState.Error -> {
+                        Text(
+                            text = usernameSearchState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.padding(horizontal = 16.dp, vertical = 10.dp)
+                        )
+                    }
                 }
-            } else {
-                item(key = "people_carousel") {
+            }
+
+            if (followingUsers.isNotEmpty()) {
+                item(key = "following_section_title") {
+                    Text(
+                        text = stringResource(R.string.privacy_following_section, followingUsers.size),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(start = 16.dp, end = 16.dp, top = 14.dp, bottom = 6.dp)
+                    )
+                }
+                item(key = "following_carousel") {
                     LazyRow(
                         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 6.dp),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        items(filteredUsers, key = { it.userId }) { user ->
+                        items(followingUsers, key = { it.userId }) { user ->
                             UserDirectoryCard(
                                 user = user,
-                                isFollowing = user.userId in followingIds,
+                                isFollowing = true,
                                 showOnline = !ghostModeEnabled && !user.ghostMode && user.online,
                                 onCardClick = { onOpenUserProfile(user) },
                                 onToggleFollow = { onToggleFollow(user) },
@@ -307,7 +426,7 @@ fun ExploreTabScreen(
             if (postRows.isEmpty()) {
                 item(key = "empty_explore_posts") {
                     Text(
-                        text = if (posts.isEmpty()) "No community posts shared yet." else "No posts match your search.",
+                        text = if (publicPosts.isEmpty()) "No public posts shared yet." else "No public posts match your search.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 20.dp)
@@ -460,6 +579,9 @@ fun ExploreTabScreen(
                                 onDeletePost(latest.id)
                                 selectedPost = null
                             },
+                            onUpdateVisibility = if (latest.authorId == currentUserId) {
+                                { newVis -> onUpdatePostVisibility(latest, newVis) }
+                            } else null,
                             onShareClick = {
                                 val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                     type = "text/plain"

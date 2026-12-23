@@ -81,9 +81,17 @@ test("Private profile isolates email PII & FCM token; public_profiles supports b
     })
   );
 
-  // Discoverable query succeeds, unfiltered query fails
-  await assertSucceeds(bobDb.collection("public_profiles").where("discoverable", "==", true).get());
+  // Open directory listing is strictly denied; exact username + direct UID get succeed
+  await assertSucceeds(
+    aliceDb.collection("usernames").doc("alice").set({
+      userId: ALICE_UID,
+      updatedAt: now,
+    })
+  );
+  await assertFails(bobDb.collection("public_profiles").where("discoverable", "==", true).get());
   await assertFails(bobDb.collection("public_profiles").get());
+  await assertSucceeds(bobDb.collection("usernames").doc("alice").get());
+  await assertSucceeds(bobDb.collection("public_profiles").doc(ALICE_UID).get());
 
   // Atomic follow batch succeeds
   const batch = bobDb.batch();
@@ -429,7 +437,7 @@ test("Cursor-based ordered message and feed queries enforce participant & discov
       .get()
   );
 
-  // Discoverable posts support cursor pagination
+  // Public posts support cursor pagination
   await assertSucceeds(
     aliceDb.collection("posts").doc("post_1").set({
       authorId: ALICE_UID,
@@ -440,6 +448,7 @@ test("Cursor-based ordered message and feed queries enforce participant & discov
       likedByUids: [],
       likesCount: 0,
       commentsCount: 0,
+      visibility: "public",
       discoverable: true,
       createdAt: new Date(Date.now() - 4000),
       updatedAt: new Date(Date.now() - 4000),
@@ -455,6 +464,7 @@ test("Cursor-based ordered message and feed queries enforce participant & discov
       likedByUids: [],
       likesCount: 0,
       commentsCount: 0,
+      visibility: "public",
       discoverable: true,
       createdAt: new Date(Date.now() - 2000),
       updatedAt: new Date(Date.now() - 2000),
@@ -462,14 +472,14 @@ test("Cursor-based ordered message and feed queries enforce participant & discov
   );
   const postPage1 = await assertSucceeds(
     bobDb.collection("posts")
-      .where("discoverable", "==", true)
+      .where("visibility", "==", "public")
       .orderBy("createdAt", "desc")
       .limit(1)
       .get()
   );
   await assertSucceeds(
     bobDb.collection("posts")
-      .where("discoverable", "==", true)
+      .where("visibility", "==", "public")
       .orderBy("createdAt", "desc")
       .startAfter(postPage1.docs[0])
       .limit(1)
@@ -565,6 +575,46 @@ test("Story poll stickers enforce valid options, per-user votes, and block vote 
   const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
   const now = new Date(Date.now() - 5000);
 
+  // Seed Alice's profile and follow edges for Bob and Charlie so they can view/vote on Alice's status
+  await assertSucceeds(
+    aliceDb.collection("public_profiles").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      username: "alice",
+      ghostMode: false,
+      online: true,
+      lastSeenLabel: "Online",
+      followersCount: 0,
+      followingCount: 0,
+      discoverable: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  const bobFollowBatch = bobDb.batch();
+  bobFollowBatch.set(bobDb.collection("public_profiles").doc(ALICE_UID).collection("followers").doc(BOB_UID), {
+    followerUid: BOB_UID,
+    targetUid: ALICE_UID,
+    createdAt: now,
+  });
+  bobFollowBatch.update(bobDb.collection("public_profiles").doc(ALICE_UID), {
+    followersCount: 1,
+    updatedAt: now,
+  });
+  await assertSucceeds(bobFollowBatch.commit());
+
+  const charlieFollowBatch = charlieDb.batch();
+  charlieFollowBatch.set(charlieDb.collection("public_profiles").doc(ALICE_UID).collection("followers").doc(CHARLIE_UID), {
+    followerUid: CHARLIE_UID,
+    targetUid: ALICE_UID,
+    createdAt: now,
+  });
+  charlieFollowBatch.update(charlieDb.collection("public_profiles").doc(ALICE_UID), {
+    followersCount: 2,
+    updatedAt: now,
+  });
+  await assertSucceeds(charlieFollowBatch.commit());
+
   await assertSucceeds(
     aliceDb.collection("statuses").doc("st_poll_1").set({
       authorId: ALICE_UID,
@@ -583,7 +633,7 @@ test("Story poll stickers enforce valid options, per-user votes, and block vote 
       pollQuestion: "Where should we go?",
       pollOptions: ["Beach", "Mountains", "Coffee"],
       pollVotes: {},
-      discoverable: true,
+      discoverable: false,
       expiresAtMs: Date.now() + 86400000,
       createdAt: now,
       updatedAt: now,
@@ -954,6 +1004,170 @@ test("Activity notifications enforce actor authenticity, no self-notify, and own
   );
   await assertSucceeds(
     aliceDb.collection("users").doc(ALICE_UID).collection("notifications").doc("n_like_1").delete()
+  );
+});
+
+test("Privacy rules: no profile enumeration, follower-only statuses, and post visibility (only_me, friends, public)", async () => {
+  const aliceDb = testEnv.authenticatedContext(ALICE_UID).firestore();
+  const bobDb = testEnv.authenticatedContext(BOB_UID).firestore();
+  const charlieDb = testEnv.authenticatedContext(CHARLIE_UID).firestore();
+  const now = new Date(Date.now() - 3000);
+
+  // 1. Alice sets up profile + username reservation; Bob follows Alice, Charlie does NOT
+  await assertSucceeds(
+    aliceDb.collection("public_profiles").doc(ALICE_UID).set({
+      userId: ALICE_UID,
+      displayName: "Alice",
+      username: "alice_priv",
+      ghostMode: false,
+      online: true,
+      lastSeenLabel: "Online",
+      followersCount: 0,
+      followingCount: 0,
+      discoverable: false,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("usernames").doc("alice_priv").set({
+      userId: ALICE_UID,
+      updatedAt: now,
+    })
+  );
+
+  // Enumeration denied, exact username lookup + direct profile get allowed
+  await assertFails(charlieDb.collection("public_profiles").get());
+  await assertFails(charlieDb.collection("public_profiles").where("discoverable", "==", true).get());
+  const unameSnap = await assertSucceeds(bobDb.collection("usernames").doc("alice_priv").get());
+  await assertSucceeds(bobDb.collection("public_profiles").doc(unameSnap.data().userId).get());
+
+  // Bob follows Alice
+  const followBatch = bobDb.batch();
+  followBatch.set(bobDb.collection("public_profiles").doc(ALICE_UID).collection("followers").doc(BOB_UID), {
+    followerUid: BOB_UID,
+    targetUid: ALICE_UID,
+    createdAt: now,
+  });
+  followBatch.update(bobDb.collection("public_profiles").doc(ALICE_UID), {
+    followersCount: 1,
+    updatedAt: now,
+  });
+  await assertSucceeds(followBatch.commit());
+
+  // 2. Follower-only 24h status
+  await assertSucceeds(
+    aliceDb.collection("statuses").doc("st_priv_1").set({
+      authorId: ALICE_UID,
+      authorName: "Alice",
+      authorHandle: "alice_priv",
+      textStatus: true,
+      textContent: "Followers only update!",
+      gradientIndex: 0,
+      fontStyleIndex: 0,
+      imageBase64: "",
+      caption: "",
+      viewerIds: [],
+      viewerNames: [],
+      viewerTimestamps: {},
+      reactions: {},
+      discoverable: false,
+      expiresAtMs: Date.now() + 86400000,
+      createdAt: now,
+      updatedAt: now,
+    })
+  );
+  await assertSucceeds(aliceDb.collection("statuses").doc("st_priv_1").get());
+  await assertSucceeds(bobDb.collection("statuses").doc("st_priv_1").get());
+  await assertSucceeds(bobDb.collection("statuses").where("authorId", "==", ALICE_UID).get());
+  await assertFails(charlieDb.collection("statuses").doc("st_priv_1").get());
+  await assertFails(charlieDb.collection("statuses").where("authorId", "==", ALICE_UID).get());
+  await assertFails(
+    charlieDb.collection("statuses").doc("st_priv_1").update({
+      reactions: { [CHARLIE_UID]: "🔥" },
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+
+  // 3. Feed post visibility: only_me, friends, public
+  const basePost = {
+    authorId: ALICE_UID,
+    authorName: "Alice",
+    authorHandle: "alice_priv",
+    imageBase64: "img_data",
+    likedByUids: [],
+    likesCount: 0,
+    commentsCount: 0,
+    createdAt: now,
+    updatedAt: now,
+  };
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("p_only_me").set({
+      ...basePost,
+      caption: "Private diary",
+      visibility: "only_me",
+      discoverable: false,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("p_friends").set({
+      ...basePost,
+      caption: "Friends only",
+      visibility: "friends",
+      discoverable: false,
+    })
+  );
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("p_public").set({
+      ...basePost,
+      caption: "Public post",
+      visibility: "public",
+      discoverable: true,
+    })
+  );
+
+  // only_me: author yes, follower Bob no, stranger Charlie no
+  await assertSucceeds(aliceDb.collection("posts").doc("p_only_me").get());
+  await assertFails(bobDb.collection("posts").doc("p_only_me").get());
+  await assertFails(charlieDb.collection("posts").doc("p_only_me").get());
+
+  // friends: author yes, follower Bob yes (get + query), stranger Charlie no
+  await assertSucceeds(aliceDb.collection("posts").doc("p_friends").get());
+  await assertSucceeds(bobDb.collection("posts").doc("p_friends").get());
+  await assertSucceeds(
+    bobDb.collection("posts")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "friends")
+      .get()
+  );
+  await assertFails(charlieDb.collection("posts").doc("p_friends").get());
+  await assertFails(
+    charlieDb.collection("posts")
+      .where("authorId", "==", ALICE_UID)
+      .where("visibility", "==", "friends")
+      .get()
+  );
+
+  // public: everyone signed-in can read
+  await assertSucceeds(charlieDb.collection("posts").doc("p_public").get());
+  await assertSucceeds(
+    charlieDb.collection("posts").where("visibility", "==", "public").get()
+  );
+
+  // Author can update visibility + discoverable; non-author cannot
+  await assertSucceeds(
+    aliceDb.collection("posts").doc("p_friends").update({
+      visibility: "public",
+      discoverable: true,
+      updatedAt: new Date(Date.now() - 500),
+    })
+  );
+  await assertFails(
+    bobDb.collection("posts").doc("p_public").update({
+      visibility: "only_me",
+      discoverable: false,
+      updatedAt: new Date(Date.now() - 400),
+    })
   );
 });
 

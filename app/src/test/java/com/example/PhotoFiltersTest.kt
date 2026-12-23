@@ -188,7 +188,7 @@ class PhotoFiltersTest {
                 CreatePostSheet(
                     initialPhotoBase64 = tinyPngBase64,
                     onDismiss = {},
-                    onPublish = { _, _, _ -> }
+                    onPublish = { _, _, _, _ -> }
                 )
             }
         }

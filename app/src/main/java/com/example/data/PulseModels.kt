@@ -283,6 +283,21 @@ data class InAppNotificationBanner(
     val colorSeed: String = ""
 )
 
+enum class PostVisibility(
+    val wireValue: String,
+    val label: String,
+    val description: String
+) {
+    FRIENDS("friends", "Friends", "Only followers can see this post"),
+    PUBLIC("public", "Public", "Anyone on PulseGram can see this post"),
+    ONLY_ME("only_me", "Only Me", "Only visible to you");
+
+    companion object {
+        fun fromWire(raw: String?): PostVisibility =
+            entries.firstOrNull { it.wireValue == raw?.trim()?.lowercase() } ?: FRIENDS
+    }
+}
+
 @Keep
 @IgnoreExtraProperties
 data class FeedPost(
@@ -297,10 +312,14 @@ data class FeedPost(
     val likedByUids: List<String> = emptyList(),
     val likesCount: Long = 0L,
     val commentsCount: Long = 0L,
-    val discoverable: Boolean = true,
+    val visibility: String = PostVisibility.FRIENDS.wireValue,
+    val discoverable: Boolean = false,
     @ServerTimestamp val createdAt: Timestamp? = null,
     @ServerTimestamp val updatedAt: Timestamp? = null
-)
+) {
+    val postVisibility: PostVisibility
+        get() = PostVisibility.fromWire(visibility)
+}
 
 @Keep
 @IgnoreExtraProperties

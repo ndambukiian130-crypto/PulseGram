@@ -65,7 +65,7 @@ class FeedCollectionAndLikeAnimationTest {
                     onDeletePost = {},
                     onOpenComments = {},
                     onCloseComments = {},
-                    onCreatePost = { _, _, _, onDone -> onDone() },
+                    onCreatePost = { _, _, _, _, onDone -> onDone() },
                     onAddStatusClick = {},
                     onOpenAuthorStatuses = {},
                     onRefresh = {}
@@ -239,7 +239,7 @@ class FeedCollectionAndLikeAnimationTest {
                         submittedText = text
                         onDone()
                     },
-                    onCreatePost = { _, _, _, onDone -> onDone() },
+                    onCreatePost = { _, _, _, _, onDone -> onDone() },
                     onAddStatusClick = {},
                     onOpenAuthorStatuses = {},
                     onRefresh = {}

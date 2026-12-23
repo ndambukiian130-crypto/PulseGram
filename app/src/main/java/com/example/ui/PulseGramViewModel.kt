@@ -29,6 +29,7 @@ import com.example.data.MediaUploadAdapter
 import com.example.data.PendingMessage
 import com.example.data.reconcilePendingMessages
 import com.example.data.PostComment
+import com.example.data.PostVisibility
 import com.example.data.PrivateUser
 import com.example.data.PublicProfile
 import com.example.data.PulseE2eeCrypto
@@ -74,6 +75,14 @@ import org.webrtc.IceCandidate
 import java.util.Collections
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+
+sealed interface UsernameSearchState {
+    data object Idle : UsernameSearchState
+    data class Searching(val query: String) : UsernameSearchState
+    data class Found(val profile: PublicProfile) : UsernameSearchState
+    data class NotFound(val query: String) : UsernameSearchState
+    data class Error(val message: String) : UsernameSearchState
+}
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class PulseGramViewModel(
@@ -251,14 +260,15 @@ class PulseGramViewModel(
         }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyMap())
 
-    val allPublicProfilesState: StateFlow<UiState<List<PublicProfile>>> =
-        repository.observePublicProfiles(currentUserId).toUiStateFlow("public_profiles")
+    private val _knownProfilesMap = MutableStateFlow<Map<String, PublicProfile>>(emptyMap())
+    private val _usernameSearchState = MutableStateFlow<UsernameSearchState>(UsernameSearchState.Idle)
+    val usernameSearchState: StateFlow<UsernameSearchState> = _usernameSearchState.asStateFlow()
+    private val fetchedProfileIds = Collections.synchronizedSet(mutableSetOf<String>())
 
-    val myPublicProfileState: StateFlow<PublicProfile?> = allPublicProfilesState
-        .map { state ->
-            (state as? UiState.Success)?.data?.firstOrNull { it.userId == currentUserId }
-        }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), null)
+    val myPublicProfileState: StateFlow<PublicProfile?> =
+        repository.observePublicProfile(currentUserId)
+            .catch { emit(null) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), null)
 
     val blockedUsersState: StateFlow<List<BlockedUser>> =
         repository.observeBlockedUsers(currentUserId)
@@ -269,15 +279,6 @@ class PulseGramViewModel(
         .map { list -> list.map { it.blockedUid }.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
 
-    val directoryState: StateFlow<List<PublicProfile>> = combine(
-        allPublicProfilesState,
-        blockedUidsState
-    ) { state, blocked ->
-        (state as? UiState.Success)?.data
-            ?.filter { it.userId != currentUserId && it.userId !in blocked }
-            .orEmpty()
-    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
-
     val followingIdsState: StateFlow<Set<String>> =
         repository.observeFollowingIds(currentUserId)
             .catch { emit(emptySet()) }
@@ -287,6 +288,55 @@ class PulseGramViewModel(
         repository.observeFollowerIds(currentUserId)
             .catch { emit(emptySet()) }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
+
+    val chatsState: StateFlow<UiState<List<ChatThread>>> =
+        repository.observeChats(currentUserId).toUiStateFlow("chats")
+
+    private val connectedPeerIdsState: StateFlow<Set<String>> = combine(
+        followingIdsState,
+        followerIdsState,
+        chatsState
+    ) { following, followers, chatsUi ->
+        val chatPeers = (chatsUi as? UiState.Success)?.data.orEmpty()
+            .flatMap { it.participantIds }
+            .filter { it != currentUserId }
+            .toSet()
+        (following + followers + chatPeers).filter { it.isNotBlank() && it != currentUserId }.toSet()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
+
+    val allPublicProfilesState: StateFlow<UiState<List<PublicProfile>>> = combine(
+        myPublicProfileState,
+        _knownProfilesMap,
+        connectedPeerIdsState
+    ) { myProf, knownMap, connectedIds ->
+        val missing = connectedIds.filter { it !in knownMap && it !in fetchedProfileIds }.toSet()
+        if (missing.isNotEmpty()) {
+            fetchedProfileIds.addAll(missing)
+            viewModelScope.launch {
+                val fetched = repository.fetchProfilesByIds(missing)
+                if (fetched.isNotEmpty()) {
+                    _knownProfilesMap.value = _knownProfilesMap.value + fetched
+                } else {
+                    fetchedProfileIds.removeAll(missing)
+                }
+            }
+        }
+        val combined = buildList {
+            myProf?.let { add(it) }
+            knownMap.values.forEach { if (it.userId != currentUserId) add(it) }
+        }.distinctBy { it.userId }.sortedBy { it.displayName.lowercase() }
+        UiState.Success(combined)
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
+
+    val directoryState: StateFlow<List<PublicProfile>> = combine(
+        allPublicProfilesState,
+        connectedPeerIdsState,
+        blockedUidsState
+    ) { state, connectedIds, blocked ->
+        (state as? UiState.Success)?.data
+            ?.filter { it.userId != currentUserId && it.userId in connectedIds && it.userId !in blocked }
+            .orEmpty()
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
 
     val followersProfilesState: StateFlow<List<PublicProfile>> = combine(
         followerIdsState,
@@ -313,9 +363,6 @@ class PulseGramViewModel(
         savedPostTagsState
             .map { it.keys }
             .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
-
-    val chatsState: StateFlow<UiState<List<ChatThread>>> =
-        repository.observeChats(currentUserId).toUiStateFlow("chats")
 
     private val headPostsPageState: StateFlow<UiState<CursorPage<FeedPost>>> =
         run {
@@ -355,25 +402,54 @@ class PulseGramViewModel(
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), false)
 
+    private val myPostsState: StateFlow<List<FeedPost>> =
+        repository.observeMyPosts(currentUserId)
+            .catch { emit(emptyList()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
+    private val followedFriendsPostsState: StateFlow<List<FeedPost>> =
+        followingIdsState.flatMapLatest { followed ->
+            repository.observeFollowedFriendsPosts(currentUserId, followed)
+                .catch { emit(emptyList()) }
+        }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
     val postsState: StateFlow<UiState<List<FeedPost>>> = combine(
         headPostsPageState,
         _olderPosts,
+        myPostsState,
+        followedFriendsPostsState,
+        followingIdsState,
         blockedUidsState
-    ) { headUi, older, blocked ->
-        when (headUi) {
-            is UiState.Success -> UiState.Success(
-                CursorPaginationMerger.mergePosts(
-                    head = headUi.data.items,
-                    older = older,
-                    blockedUids = blocked
-                )
-            )
-            is UiState.Error -> if (older.isNotEmpty()) {
-                UiState.Success(CursorPaginationMerger.mergePosts(emptyList(), older, blocked))
-            } else headUi
-            UiState.Loading -> if (older.isNotEmpty()) {
-                UiState.Success(CursorPaginationMerger.mergePosts(emptyList(), older, blocked))
-            } else UiState.Loading
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val headUi = values[0] as UiState<CursorPage<FeedPost>>
+        @Suppress("UNCHECKED_CAST")
+        val older = values[1] as List<FeedPost>
+        @Suppress("UNCHECKED_CAST")
+        val myPosts = values[2] as List<FeedPost>
+        @Suppress("UNCHECKED_CAST")
+        val friendsPosts = values[3] as List<FeedPost>
+        @Suppress("UNCHECKED_CAST")
+        val followingIds = values[4] as Set<String>
+        @Suppress("UNCHECKED_CAST")
+        val blocked = values[5] as Set<String>
+
+        val publicHead = (headUi as? UiState.Success)?.data?.items.orEmpty()
+        val merged = (myPosts + friendsPosts + publicHead + older)
+            .distinctBy { it.id }
+            .filter { post ->
+                post.authorId !in blocked && (
+                    post.authorId == currentUserId ||
+                        post.postVisibility == PostVisibility.PUBLIC ||
+                        (post.postVisibility == PostVisibility.FRIENDS && post.authorId in followingIds)
+                    )
+            }
+            .sortedByDescending { it.createdAt?.toDate()?.time ?: Long.MAX_VALUE }
+
+        when {
+            merged.isNotEmpty() || headUi is UiState.Success -> UiState.Success(merged)
+            headUi is UiState.Error -> headUi
+            else -> UiState.Loading
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
 
@@ -413,11 +489,21 @@ class PulseGramViewModel(
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
 
     val statusesState: StateFlow<UiState<List<StatusStory>>> = combine(
-        repository.observeStatuses(currentUserId).toUiStateFlow("statuses"),
+        followingIdsState.flatMapLatest { followed ->
+            repository.observeStatusesForAuthors(currentUserId, followed)
+                .toUiStateFlow("statuses")
+        },
+        followingIdsState,
         blockedUidsState
-    ) { statusUi, blocked ->
+    ) { statusUi, followingIds, blocked ->
         when (statusUi) {
-            is UiState.Success -> UiState.Success(statusUi.data.filter { it.authorId !in blocked })
+            is UiState.Success -> UiState.Success(
+                statusUi.data.filter { story ->
+                    story.authorId !in blocked && (
+                        story.authorId == currentUserId || story.authorId in followingIds
+                        )
+                }
+            )
             else -> statusUi
         }
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), UiState.Loading)
@@ -2959,19 +3045,66 @@ class PulseGramViewModel(
         }
     }
 
+    fun searchUserByExactUsername(rawHandle: String) {
+        val normalized = com.example.data.ImageUtils.normalizeHandle(rawHandle)
+        if (normalized.length < 2) {
+            _usernameSearchState.value = UsernameSearchState.Error("Enter at least 2 characters for the username")
+            return
+        }
+        _usernameSearchState.value = UsernameSearchState.Searching(normalized)
+        viewModelScope.launch {
+            repository.findUserByExactUsername(normalized)
+                .onSuccess { profile ->
+                    when {
+                        profile == null || profile.userId == currentUserId -> {
+                            _usernameSearchState.value = UsernameSearchState.NotFound(normalized)
+                        }
+                        profile.userId in blockedUidsState.value -> {
+                            _usernameSearchState.value = UsernameSearchState.NotFound(normalized)
+                        }
+                        else -> {
+                            _knownProfilesMap.value = _knownProfilesMap.value + (profile.userId to profile)
+                            _usernameSearchState.value = UsernameSearchState.Found(profile)
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    _usernameSearchState.value = UsernameSearchState.Error(
+                        err.localizedMessage ?: "Unable to search username"
+                    )
+                }
+        }
+    }
+
+    fun clearUsernameSearch() {
+        _usernameSearchState.value = UsernameSearchState.Idle
+    }
+
     fun createPost(
         caption: String,
         location: String,
         imageBase64: String?,
+        visibility: PostVisibility = PostVisibility.FRIENDS,
         onDone: () -> Unit
     ) {
         viewModelScope.launch {
-            repository.createPost(resolveMyPublicProfile(), caption, location, imageBase64)
+            repository.createPost(resolveMyPublicProfile(), caption, location, imageBase64, visibility)
                 .onSuccess {
-                    emitToast("Post shared")
+                    emitToast("Post shared (${visibility.label})")
                     onDone()
                 }
                 .onFailure { emitToast(it.localizedMessage ?: "Failed to create post") }
+        }
+    }
+
+    fun updatePostVisibility(post: FeedPost, visibility: PostVisibility) {
+        if (post.authorId != currentUserId || post.postVisibility == visibility) return
+        viewModelScope.launch {
+            repository.updatePostVisibility(post.id, visibility)
+                .onSuccess {
+                    emitToast("Post visibility set to ${visibility.label}")
+                }
+                .onFailure { emitToast(it.localizedMessage ?: "Could not update visibility") }
         }
     }
 

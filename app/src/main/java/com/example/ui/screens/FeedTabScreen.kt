@@ -56,7 +56,9 @@ import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.LocationOn
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.People
 import androidx.compose.material.icons.filled.PhotoCamera
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.ThumbDown
 import androidx.compose.material.icons.filled.ThumbUp
@@ -64,6 +66,8 @@ import androidx.compose.material.icons.outlined.ThumbDown
 import androidx.compose.material.icons.outlined.ThumbUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FloatingActionButton
 import androidx.compose.material3.HorizontalDivider
@@ -117,6 +121,7 @@ import com.example.data.ImageUtils
 import com.example.data.PhotoAdjustments
 import com.example.data.PhotoFilter
 import com.example.data.PostComment
+import com.example.data.PostVisibility
 import com.example.data.PublicProfile
 import com.example.data.StatusStory
 import com.example.data.buildCombinedColorMatrix
@@ -163,7 +168,8 @@ fun FeedTabScreen(
     onCloseComments: () -> Unit,
     onSubmitComment: (post: FeedPost, text: String, replyToCommentId: String, replyToAuthorName: String, rootCommentId: String, onDone: () -> Unit) -> Unit = { _, _, _, _, _, _ -> },
     onVoteComment: (post: FeedPost, comment: PostComment, isLike: Boolean) -> Unit = { _, _, _ -> },
-    onCreatePost: (caption: String, location: String, imageBase64: String?, onDone: () -> Unit) -> Unit,
+    onCreatePost: (caption: String, location: String, imageBase64: String?, visibility: PostVisibility, onDone: () -> Unit) -> Unit,
+    onUpdatePostVisibility: (FeedPost, PostVisibility) -> Unit = { _, _ -> },
     onAddStatusClick: () -> Unit,
     onOpenAuthorStatuses: (String) -> Unit,
     onOpenUserProfile: (PublicProfile) -> Unit = {},
@@ -521,6 +527,9 @@ fun FeedTabScreen(
                         },
                         onSaveClick = { onToggleSave(post, isSaved) },
                         onDeleteClick = { onDeletePost(post.id) },
+                        onUpdateVisibility = if (post.authorId == currentUserId) {
+                            { newVis -> onUpdatePostVisibility(post, newVis) }
+                        } else null,
                         onShareClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"
@@ -623,8 +632,8 @@ fun FeedTabScreen(
         CreatePostSheet(
             suggestedTags = suggestedComposerTags,
             onDismiss = { showCreatePostSheet = false },
-            onPublish = { caption, location, b64 ->
-                onCreatePost(caption, location, b64) {
+            onPublish = { caption, location, b64, visibility ->
+                onCreatePost(caption, location, b64, visibility) {
                     showCreatePostSheet = false
                 }
             }
@@ -673,7 +682,8 @@ fun FeedPostCard(
     onDeleteClick: () -> Unit,
     onShareClick: () -> Unit,
     onAuthorClick: () -> Unit = {},
-    onHashtagClick: ((String) -> Unit)? = null
+    onHashtagClick: ((String) -> Unit)? = null,
+    onUpdateVisibility: ((PostVisibility) -> Unit)? = null
 ) {
     val haptics = LocalHapticFeedback.current
     val latestOnDoubleTapLike by rememberUpdatedState(onDoubleTapLike)
@@ -718,6 +728,82 @@ fun FeedPostCard(
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
+                    }
+                }
+            }
+            val vis = post.postVisibility
+            val visIcon = when (vis) {
+                PostVisibility.PUBLIC -> Icons.Filled.Public
+                PostVisibility.FRIENDS -> Icons.Filled.People
+                PostVisibility.ONLY_ME -> Icons.Filled.Lock
+            }
+            val visLabel = when (vis) {
+                PostVisibility.PUBLIC -> stringResource(R.string.post_visibility_public)
+                PostVisibility.FRIENDS -> stringResource(R.string.post_visibility_friends)
+                PostVisibility.ONLY_ME -> stringResource(R.string.post_visibility_only_me)
+            }
+            var showVisMenu by remember(post.id) { mutableStateOf(false) }
+            Box {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.25f)),
+                    modifier = Modifier
+                        .padding(end = 6.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .then(
+                            if (isOwnPost && onUpdateVisibility != null) {
+                                Modifier
+                                    .clickable { showVisMenu = true }
+                                    .testTag("post_visibility_badge_${post.id}")
+                            } else {
+                                Modifier.testTag("post_visibility_badge_${post.id}")
+                            }
+                        )
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                    ) {
+                        Icon(
+                            imageVector = visIcon,
+                            contentDescription = visLabel,
+                            tint = if (vis == PostVisibility.ONLY_ME) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = visLabel,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                if (isOwnPost && onUpdateVisibility != null) {
+                    DropdownMenu(
+                        expanded = showVisMenu,
+                        onDismissRequest = { showVisMenu = false }
+                    ) {
+                        listOf(
+                            Triple(PostVisibility.FRIENDS, R.string.post_visibility_friends, Icons.Filled.People),
+                            Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public),
+                            Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock)
+                        ).forEach { (option, labelRes, icon) ->
+                            DropdownMenuItem(
+                                text = { Text(stringResource(labelRes)) },
+                                leadingIcon = { Icon(icon, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                onClick = {
+                                    showVisMenu = false
+                                    if (option != vis) {
+                                        onUpdateVisibility(option)
+                                    }
+                                }
+                            )
+                        }
                     }
                 }
             }
@@ -930,12 +1016,13 @@ internal fun CreatePostSheet(
     suggestedTags: List<String> = HashtagDiscovery.STARTER_TAGS,
     initialPhotoBase64: String? = null,
     onDismiss: () -> Unit,
-    onPublish: (caption: String, location: String, imageBase64: String?) -> Unit
+    onPublish: (caption: String, location: String, imageBase64: String?, visibility: PostVisibility) -> Unit
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     var caption by remember { mutableStateOf("") }
     var location by remember { mutableStateOf("") }
+    var selectedVisibility by remember { mutableStateOf(PostVisibility.FRIENDS) }
     var originalBase64 by remember { mutableStateOf(initialPhotoBase64) }
     var bakedBase64 by remember { mutableStateOf(initialPhotoBase64) }
     var bakedUpToDate by remember { mutableStateOf(true) }
@@ -1146,15 +1233,89 @@ internal fun CreatePostSheet(
                 shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth()
             )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+                text = stringResource(R.string.post_visibility_label),
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(
+                    Triple(PostVisibility.FRIENDS, R.string.post_visibility_friends, Icons.Filled.People),
+                    Triple(PostVisibility.PUBLIC, R.string.post_visibility_public, Icons.Filled.Public),
+                    Triple(PostVisibility.ONLY_ME, R.string.post_visibility_only_me, Icons.Filled.Lock)
+                ).forEach { (option, labelRes, icon) ->
+                    val isSelected = selectedVisibility == option
+                    val tagSuffix = when (option) {
+                        PostVisibility.FRIENDS -> "friends"
+                        PostVisibility.PUBLIC -> "public"
+                        PostVisibility.ONLY_ME -> "only_me"
+                    }
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (isSelected) {
+                            MaterialTheme.colorScheme.primaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainer
+                        },
+                        border = BorderStroke(
+                            width = if (isSelected) 1.5.dp else 1.dp,
+                            color = if (isSelected) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)
+                            }
+                        ),
+                        modifier = Modifier
+                            .weight(1f)
+                            .defaultMinSize(minHeight = 48.dp)
+                            .clip(RoundedCornerShape(12.dp))
+                            .clickable { selectedVisibility = option }
+                            .testTag("post_visibility_$tagSuffix")
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp)
+                        ) {
+                            Icon(
+                                imageVector = icon,
+                                contentDescription = null,
+                                tint = if (isSelected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(16.dp)
+                            )
+                            Spacer(modifier = Modifier.width(4.dp))
+                            Text(
+                                text = stringResource(labelRes),
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (isSelected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                maxLines = 1
+                            )
+                        }
+                    }
+                }
+            }
             Spacer(modifier = Modifier.height(14.dp))
             Button(
                 onClick = {
                     val src = originalBase64 ?: return@Button
                     if (isBakingForPublish) return@Button
                     if (!hasEdits) {
-                        onPublish(caption, location, src)
+                        onPublish(caption, location, src, selectedVisibility)
                     } else if (bakedUpToDate && !bakedBase64.isNullOrBlank()) {
-                        onPublish(caption, location, bakedBase64)
+                        onPublish(caption, location, bakedBase64, selectedVisibility)
                     } else {
                         isBakingForPublish = true
                         scope.launch {
@@ -1167,7 +1328,7 @@ internal fun CreatePostSheet(
                             bakedBase64 = baked
                             bakedUpToDate = true
                             isBakingForPublish = false
-                            onPublish(caption, location, baked)
+                            onPublish(caption, location, baked, selectedVisibility)
                         }
                     }
                 },

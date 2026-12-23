@@ -293,6 +293,7 @@ private fun PulseGramMainHost(
     val chatThemes by viewModel.chatThemesState.collectAsStateWithLifecycle()
     val activityHighlights by viewModel.activityHighlightsState.collectAsStateWithLifecycle()
     val unreadActivityCount by viewModel.unreadActivityCountState.collectAsStateWithLifecycle()
+    val usernameSearchState by viewModel.usernameSearchState.collectAsStateWithLifecycle()
 
     val recordingState by viewModel.recordingState.collectAsStateWithLifecycle()
     val playbackState by viewModel.playbackState.collectAsStateWithLifecycle()
@@ -771,6 +772,9 @@ private fun PulseGramMainHost(
                                             },
                                             onAddStatusClick = { showCreateStatusModal = true },
                                             onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId },
+                                            usernameSearchState = usernameSearchState,
+                                            onSearchUsername = { viewModel.searchUserByExactUsername(it) },
+                                            onClearUsernameSearch = { viewModel.clearUsernameSearch() },
                                             unreadActivityCount = unreadActivityCount,
                                             onOpenNotifications = { showNotificationsScreen = true },
                                             onRefresh = { viewModel.refreshData() }
@@ -817,8 +821,11 @@ private fun PulseGramMainHost(
                                             onVoteComment = { post, comment, isLike ->
                                                 viewModel.voteComment(post, comment, isLike)
                                             },
-                                            onCreatePost = { caption, location, b64, onDone ->
-                                                viewModel.createPost(caption, location, b64, onDone)
+                                            onCreatePost = { caption, location, b64, visibility, onDone ->
+                                                viewModel.createPost(caption, location, b64, visibility, onDone)
+                                            },
+                                            onUpdatePostVisibility = { post, visibility ->
+                                                viewModel.updatePostVisibility(post, visibility)
                                             },
                                             onAddStatusClick = { showCreateStatusModal = true },
                                             onOpenAuthorStatuses = { authorId -> viewerAuthorId = authorId },
@@ -854,6 +861,9 @@ private fun PulseGramMainHost(
                                             savedPostIds = savedPostIds,
                                             currentUserId = currentUserId,
                                             ghostModeEnabled = ghostModeEnabled,
+                                            usernameSearchState = usernameSearchState,
+                                            onSearchUsername = { viewModel.searchUserByExactUsername(it) },
+                                            onClearUsernameSearch = { viewModel.clearUsernameSearch() },
                                             onToggleFollow = { viewModel.toggleFollow(it) },
                                             onMessageUser = { peer ->
                                                 currentTab = PulseTab.CHATS
@@ -862,6 +872,9 @@ private fun PulseGramMainHost(
                                             onToggleLike = { viewModel.toggleLike(it) },
                                             onToggleSave = { post, saved -> viewModel.toggleSave(post.id, saved) },
                                             onDeletePost = { postId -> viewModel.deletePost(postId) },
+                                            onUpdatePostVisibility = { post, visibility ->
+                                                viewModel.updatePostVisibility(post, visibility)
+                                            },
                                             onOpenUserProfile = { peer -> inspectedUserProfile = peer },
                                             onOpenComments = { post ->
                                                 sharedCommentsPost = post
@@ -1368,6 +1381,9 @@ private fun PulseGramMainHost(
                             viewModel.deletePost(latestPost.id)
                             inspectedPost = null
                         },
+                        onUpdateVisibility = if (latestPost.authorId == currentUserId) {
+                            { newVis -> viewModel.updatePostVisibility(latestPost, newVis) }
+                        } else null,
                         onShareClick = {
                             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                 type = "text/plain"

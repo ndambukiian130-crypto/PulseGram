@@ -168,7 +168,7 @@
     },
     "FeedPost": {
       "title": "FeedPost",
-      "description": "Public real-user feed post.",
+      "description": "User feed post with explicit visibility (friends, public, or only_me).",
       "type": "object",
       "properties": {
         "authorId": { "type": "string" },
@@ -181,6 +181,7 @@
         "likedByUids": { "type": "array" },
         "likesCount": { "type": "integer" },
         "commentsCount": { "type": "integer" },
+        "visibility": { "type": "string", "enum": ["friends", "public", "only_me"] },
         "discoverable": { "type": "boolean" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }

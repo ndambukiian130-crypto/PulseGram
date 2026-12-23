@@ -213,7 +213,7 @@ fun StatusTabScreen(
                         )
                         Text(
                             text = if (ghostModeEnabled) "Ghost Mode ON — view stealthily"
-                            else "Disappears after 24 hours",
+                            else "24h • Visible only to your followers",
                             style = MaterialTheme.typography.bodySmall,
                             color = if (ghostModeEnabled) MaterialTheme.colorScheme.primary
                             else MaterialTheme.colorScheme.onSurfaceVariant
@@ -275,7 +275,7 @@ fun StatusTabScreen(
                             )
                             Text(
                                 text = when {
-                                    myStatuses.isEmpty() -> "Tap to add a text or photo status"
+                                    myStatuses.isEmpty() -> "Tap to add a status • Followers only"
                                     ghostModeEnabled -> "${myStatuses.size} active • Impressions & viewers hidden (Ghost ON)"
                                     else -> {
                                         val impWord = if (totalMyImpressions == 1) "impression" else "impressions"
@@ -410,7 +410,7 @@ fun StatusTabScreen(
                             )
                             Spacer(modifier = Modifier.height(4.dp))
                             Text(
-                                text = "Live 24-hour statuses shared by registered users will appear here.",
+                                text = "Statuses are private to followers. Search a friend's exact @username in Explore and follow them to see their 24h updates.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 textAlign = TextAlign.Center
