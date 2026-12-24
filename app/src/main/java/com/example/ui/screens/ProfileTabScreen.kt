@@ -51,12 +51,17 @@ import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Lock
 import android.content.Intent
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Notifications
 import androidx.compose.material.icons.filled.People
+import androidx.compose.material.icons.filled.PersonAddAlt1
 import androidx.compose.material.icons.filled.PhotoLibrary
+import androidx.compose.material.icons.filled.QrCode2
 import androidx.compose.material.icons.filled.Router
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Share
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Vibration
 import androidx.compose.material.icons.filled.VolumeUp
 import androidx.compose.material3.AlertDialog
@@ -107,11 +112,15 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.data.AddMeSettings
 import com.example.data.BlockedUser
 import com.example.data.CallRelayConfig
+import com.example.data.DeviceSession
 import com.example.data.FeedPost
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
+import com.example.data.PrivacyCheckupSettings
+import com.example.data.PrivacyVisibilityResolver
 import com.example.data.PrivateUser
 import com.example.data.PublicProfile
 import com.example.data.PulseGramRepository.PushTokenSyncReport
@@ -119,6 +128,7 @@ import com.example.notifications.PulseNotificationHelper
 import com.example.notifications.PushRelayConfig
 import com.example.notifications.RelayPingResult
 import com.example.ui.components.GhostIcon
+import com.example.ui.components.ProfileShareQrSheet
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.theme.PulseEmerald
@@ -162,6 +172,14 @@ fun ProfileTabScreen(
     },
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleGhostMode: (Boolean) -> Unit,
+    privacySettings: PrivacyCheckupSettings = PrivacyCheckupSettings(),
+    onUpdatePrivacySettings: (PrivacyCheckupSettings) -> Unit = {},
+    devices: List<DeviceSession> = emptyList(),
+    currentDeviceId: String = "",
+    addMeSettings: AddMeSettings = AddMeSettings(),
+    onRemoveDevice: (String) -> Unit = {},
+    onUpdateAddMeSettings: (AddMeSettings) -> Unit = {},
+    onOpenProfileByLink: (String, Boolean) -> Unit = { _, _ -> },
     onToggleBiometricLock: (Boolean) -> Unit,
     onToggleInteractionSounds: (Boolean) -> Unit = {},
     onToggleHapticFeedback: (Boolean) -> Unit = {},
@@ -191,7 +209,10 @@ fun ProfileTabScreen(
     var showEditSheet by remember { mutableStateOf(false) }
     var showOverflowMenu by remember { mutableStateOf(false) }
     var showSettingsScreen by remember { mutableStateOf(false) }
+    var showPrivacyCheckupScreen by remember { mutableStateOf(false) }
     var showFullSavedSheet by remember { mutableStateOf(false) }
+    var showShareQrSheet by remember { mutableStateOf(false) }
+    var shareQrInitialTab by remember { mutableIntStateOf(0) }
     var activeFollowSheetMode by remember { mutableStateOf<FollowListMode?>(null) }
 
     val displayName = myProfile?.displayName?.ifBlank { privateUser?.displayName }
@@ -242,10 +263,23 @@ fun ProfileTabScreen(
         }
     }
 
+    if (showPrivacyCheckupScreen) {
+        PrivacyCheckupScreen(
+            settings = privacySettings,
+            ghostModeEnabled = ghostModeEnabled,
+            blockedUsersCount = blockedUsers.size,
+            onBack = { showPrivacyCheckupScreen = false },
+            onUpdateSettings = onUpdatePrivacySettings,
+            onToggleGhostMode = onToggleGhostMode
+        )
+        return
+    }
+
     if (showSettingsScreen) {
         ProfileSettingsScreen(
             isDarkTheme = isDarkTheme,
             ghostModeEnabled = ghostModeEnabled,
+            privacySettings = privacySettings,
             biometricLockEnabled = biometricLockEnabled,
             interactionSoundsEnabled = interactionSoundsEnabled,
             hapticFeedbackEnabled = hapticFeedbackEnabled,
@@ -258,6 +292,15 @@ fun ProfileTabScreen(
             onBack = { showSettingsScreen = false },
             onToggleDarkTheme = onToggleDarkTheme,
             onToggleGhostMode = onToggleGhostMode,
+            onUpdatePrivacySettings = onUpdatePrivacySettings,
+            devices = devices,
+            currentDeviceId = currentDeviceId,
+            addMeSettings = addMeSettings,
+            profileDisplayName = displayName,
+            profileUsername = username,
+            onRemoveDevice = onRemoveDevice,
+            onUpdateAddMeSettings = onUpdateAddMeSettings,
+            onOpenProfileByLink = onOpenProfileByLink,
             onToggleBiometricLock = onToggleBiometricLock,
             onToggleInteractionSounds = onToggleInteractionSounds,
             onToggleHapticFeedback = onToggleHapticFeedback,
@@ -324,6 +367,17 @@ fun ProfileTabScreen(
                                     showSettingsScreen = true
                                 },
                                 modifier = Modifier.testTag("menu_open_settings")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.privacy_checkup_title)) },
+                                leadingIcon = {
+                                    Icon(Icons.Filled.Shield, contentDescription = null)
+                                },
+                                onClick = {
+                                    showOverflowMenu = false
+                                    showPrivacyCheckupScreen = true
+                                },
+                                modifier = Modifier.testTag("menu_open_privacy_checkup")
                             )
                             DropdownMenuItem(
                                 text = { Text("Edit Profile") },
@@ -528,17 +582,73 @@ fun ProfileTabScreen(
 
                         Spacer(modifier = Modifier.height(14.dp))
 
-                        OutlinedButton(
-                            onClick = { showEditSheet = true },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("edit_profile_button")
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text("Edit Profile & Cover", fontWeight = FontWeight.SemiBold)
+                            OutlinedButton(
+                                onClick = { showEditSheet = true },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("edit_profile_button")
+                            ) {
+                                Icon(Icons.Filled.Edit, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    "Edit Profile & Cover",
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = {
+                                    shareQrInitialTab = 0
+                                    showShareQrSheet = true
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .height(48.dp)
+                                    .testTag("profile_share_button")
+                            ) {
+                                Icon(Icons.Filled.Share, contentDescription = null, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.profile_share_button), fontWeight = FontWeight.SemiBold)
+                            }
+                            Surface(
+                                onClick = {
+                                    shareQrInitialTab = 0
+                                    showShareQrSheet = true
+                                },
+                                shape = RoundedCornerShape(12.dp),
+                                color = MaterialTheme.colorScheme.primaryContainer,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)),
+                                modifier = Modifier
+                                    .size(48.dp)
+                                    .testTag("profile_qr_button")
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Icon(
+                                        imageVector = Icons.Filled.QrCode2,
+                                        contentDescription = stringResource(R.string.profile_qr_button_desc),
+                                        tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
+                            }
+                        }
+                        if (showShareQrSheet) {
+                            ProfileShareQrSheet(
+                                displayName = displayName,
+                                username = username,
+                                allowAddByQr = addMeSettings.allowByQr,
+                                initialTab = shareQrInitialTab,
+                                onDismiss = { showShareQrSheet = false },
+                                onOpenProfileByLink = onOpenProfileByLink
+                            )
                         }
                     }
                 }
@@ -774,6 +884,7 @@ private fun StatBlock(
 private fun ProfileSettingsScreen(
     isDarkTheme: Boolean,
     ghostModeEnabled: Boolean,
+    privacySettings: PrivacyCheckupSettings = PrivacyCheckupSettings(),
     biometricLockEnabled: Boolean,
     interactionSoundsEnabled: Boolean,
     hapticFeedbackEnabled: Boolean,
@@ -786,6 +897,15 @@ private fun ProfileSettingsScreen(
     onBack: () -> Unit,
     onToggleDarkTheme: (Boolean) -> Unit,
     onToggleGhostMode: (Boolean) -> Unit,
+    onUpdatePrivacySettings: (PrivacyCheckupSettings) -> Unit = {},
+    devices: List<DeviceSession> = emptyList(),
+    currentDeviceId: String = "",
+    addMeSettings: AddMeSettings = AddMeSettings(),
+    profileDisplayName: String = "",
+    profileUsername: String = "",
+    onRemoveDevice: (String) -> Unit = {},
+    onUpdateAddMeSettings: (AddMeSettings) -> Unit = {},
+    onOpenProfileByLink: (String, Boolean) -> Unit = { _, _ -> },
     onToggleBiometricLock: (Boolean) -> Unit,
     onToggleInteractionSounds: (Boolean) -> Unit,
     onToggleHapticFeedback: (Boolean) -> Unit,
@@ -802,6 +922,10 @@ private fun ProfileSettingsScreen(
     var showTurnDialog by remember { mutableStateOf(false) }
     var showDeleteDialog by remember { mutableStateOf(false) }
     var showNotificationSoundsScreen by remember { mutableStateOf(false) }
+    var showPrivacyCheckupScreen by remember { mutableStateOf(false) }
+    var showManageDevicesScreen by remember { mutableStateOf(false) }
+    var showAddMethodsScreen by remember { mutableStateOf(false) }
+    var showMyQrSheet by remember { mutableStateOf(false) }
     val hasNotificationPermission = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
         ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
     } else {
@@ -819,6 +943,52 @@ private fun ProfileSettingsScreen(
         }
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
+    if (showPrivacyCheckupScreen) {
+        PrivacyCheckupScreen(
+            settings = privacySettings,
+            ghostModeEnabled = ghostModeEnabled,
+            blockedUsersCount = blockedUsers.size,
+            onBack = { showPrivacyCheckupScreen = false },
+            onUpdateSettings = onUpdatePrivacySettings,
+            onToggleGhostMode = onToggleGhostMode
+        )
+        return
+    }
+
+    if (showManageDevicesScreen) {
+        ManageDevicesScreen(
+            devices = devices,
+            currentDeviceId = currentDeviceId,
+            onBack = { showManageDevicesScreen = false },
+            onRemoveDevice = onRemoveDevice
+        )
+        return
+    }
+
+    if (showAddMethodsScreen) {
+        AddMethodsSettingsScreen(
+            settings = addMeSettings,
+            onBack = { showAddMethodsScreen = false },
+            onUpdateSettings = onUpdateAddMeSettings,
+            onOpenMyQrCode = { showMyQrSheet = true }
+        )
+        if (showMyQrSheet) {
+            ProfileShareQrSheet(
+                displayName = profileDisplayName,
+                username = profileUsername,
+                allowAddByQr = addMeSettings.allowByQr,
+                initialTab = 0,
+                onDismiss = { showMyQrSheet = false },
+                onOpenProfileByLink = { raw, viaQr ->
+                    showAddMethodsScreen = false
+                    onBack()
+                    onOpenProfileByLink(raw, viaQr)
+                }
+            )
+        }
+        return
     }
 
     if (showNotificationSoundsScreen) {
@@ -875,6 +1045,180 @@ private fun ProfileSettingsScreen(
                 modifier = Modifier.fillMaxWidth()
             ) {
                 Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showManageDevicesScreen = true }
+                            .padding(vertical = 10.dp)
+                            .testTag("open_manage_devices_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Devices,
+                            contentDescription = stringResource(R.string.settings_manage_devices_title),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_manage_devices_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_manage_devices_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        if (devices.isNotEmpty()) {
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Surface(
+                                shape = CircleShape,
+                                color = MaterialTheme.colorScheme.surfaceVariant
+                            ) {
+                                Text(
+                                    text = devices.size.toString(),
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showBlockedSheet = true }
+                            .padding(vertical = 10.dp)
+                            .testTag("open_block_list_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Block,
+                            contentDescription = stringResource(R.string.settings_block_list_title),
+                            tint = MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_block_list_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_block_list_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.surfaceVariant
+                        ) {
+                            Text(
+                                text = stringResource(R.string.settings_block_list_count, blockedUsers.size),
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showPrivacyCheckupScreen = true }
+                            .padding(vertical = 10.dp)
+                            .testTag("open_privacy_checkup_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shield,
+                            contentDescription = stringResource(R.string.settings_privacy_title),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_privacy_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.privacy_checkup_settings_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = privacySettings.levelLabel,
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { showAddMethodsScreen = true }
+                            .padding(vertical = 10.dp)
+                            .testTag("open_add_methods_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.PersonAddAlt1,
+                            contentDescription = stringResource(R.string.settings_add_methods_title),
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(22.dp)
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.settings_add_methods_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.settings_add_methods_desc),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Surface(
+                            shape = CircleShape,
+                            color = MaterialTheme.colorScheme.primaryContainer
+                        ) {
+                            Text(
+                                text = "${addMeSettings.enabledCount}/3",
+                                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.25f))
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1572,7 +1916,11 @@ private fun FollowListBottomSheet(
                             PulseAvatar(
                                 name = user.displayName,
                                 colorSeed = user.userId,
-                                avatarBase64 = user.avatarBase64,
+                                avatarBase64 = PrivacyVisibilityResolver.visibleAvatarBase64(
+                                    target = user,
+                                    viewerUid = "",
+                                    viewerFollowingIds = followingIds
+                                ),
                                 size = 44.dp
                             )
                             Spacer(modifier = Modifier.width(12.dp))

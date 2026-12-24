@@ -70,6 +70,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.TextFields
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material.icons.filled.VisibilityOff
+import androidx.compose.material.icons.filled.ZoomIn
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -139,7 +140,9 @@ import com.example.data.formatFilterBadgeLabel
 import com.example.data.hasActivePhotoEdits
 import com.example.ui.components.ActiveFilterBadgePill
 import com.example.ui.components.GhostToggleChip
+import com.example.ui.components.MediaPreSendPreviewDialog
 import com.example.ui.components.PhotoVignetteOverlay
+import com.example.ui.components.PreSendPreviewTarget
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.QuickHashtagSuggestionRow
@@ -644,6 +647,7 @@ fun CreateStatusModal(
     var activeCustomFilterId by remember { mutableStateOf<String?>(null) }
     var activeCustomFilterName by remember { mutableStateOf<String?>(null) }
     var showFilterEditor by remember { mutableStateOf(false) }
+    var showFullZoomPreview by remember { mutableStateOf(false) }
     var isBakingForPublish by remember { mutableStateOf(false) }
     var photoCaption by remember { mutableStateOf("") }
     var showPollEditor by remember { mutableStateOf(false) }
@@ -694,10 +698,13 @@ fun CreateStatusModal(
             if (!isTextMode && !originalPhotoBase64.isNullOrBlank()) {
                 PulseMediaImage(
                     imageBase64 = originalPhotoBase64 ?: "",
-                    contentDescription = "Selected photo status",
+                    contentDescription = "Selected photo status — tap to zoom and preview",
                     contentScale = ContentScale.Fit,
                     colorFilter = previewColorFilter,
-                    modifier = Modifier.fillMaxSize()
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .clickable { showFullZoomPreview = true }
+                        .testTag("story_photo_preview_canvas")
                 )
                 PhotoVignetteOverlay(
                     strength = appliedAdjustments.vignette,
@@ -1059,6 +1066,35 @@ fun CreateStatusModal(
                             modifier = Modifier
                                 .minimumInteractiveComponentSize()
                                 .clip(CircleShape)
+                                .clickable { showFullZoomPreview = true }
+                                .testTag("story_preview_zoom_button")
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.ZoomIn,
+                                    contentDescription = stringResource(R.string.story_preview_zoom_desc),
+                                    tint = Color.White,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Text(
+                                    text = stringResource(R.string.story_preview_zoom),
+                                    color = Color.White,
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                        Surface(
+                            shape = CircleShape,
+                            color = Color.White.copy(alpha = 0.18f),
+                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.4f)),
+                            modifier = Modifier
+                                .minimumInteractiveComponentSize()
+                                .clip(CircleShape)
                                 .clickable { showFilterEditor = true }
                                 .testTag("story_open_studio_button")
                         ) {
@@ -1178,6 +1214,78 @@ fun CreateStatusModal(
     }
 
     val studioSource = originalPhotoBase64
+    if (showFullZoomPreview && !showFilterEditor && !isTextMode && studioSource != null) {
+        val cleanPollOptionsPreview = pollOptions.map { it.trim() }.filter { it.isNotBlank() }
+        val isPollValidPreview = !showPollEditor || (pollQuestion.trim().isNotBlank() && cleanPollOptionsPreview.size >= 2)
+        MediaPreSendPreviewDialog(
+            target = PreSendPreviewTarget.ImagePreview(
+                imageBase64 = studioSource,
+                title = stringResource(R.string.preview_story_title),
+                sendLabel = stringResource(R.string.preview_share_status_action),
+                showFilters = true,
+                initialCaption = photoCaption,
+                captionPlaceholder = "Add a caption overlay...",
+                selectedFilter = appliedFilter,
+                selectedIntensity = appliedIntensity,
+                selectedAdjustments = appliedAdjustments,
+                selectedCustomFilterId = activeCustomFilterId,
+                selectedCustomFilterName = activeCustomFilterName,
+                customFilters = customFilters,
+                onSelectFilter = { filter ->
+                    appliedFilter = filter
+                    appliedIntensity = 1f
+                    appliedAdjustments = PhotoAdjustments.NEUTRAL
+                    activeCustomFilterId = null
+                    activeCustomFilterName = null
+                    bakedUpToDate = (filter == PhotoFilter.ORIGINAL)
+                    if (filter == PhotoFilter.ORIGINAL) bakedPhotoBase64 = studioSource
+                },
+                onSelectCustomFilter = { saved ->
+                    appliedFilter = saved.baseFilter
+                    appliedIntensity = saved.intensity
+                    appliedAdjustments = saved.adjustments
+                    activeCustomFilterId = saved.id
+                    activeCustomFilterName = saved.name
+                    bakedUpToDate = false
+                },
+                onOpenStudio = {
+                    showFullZoomPreview = false
+                    showFilterEditor = true
+                },
+                isSending = isBakingForPublish
+            ),
+            onDismiss = { showFullZoomPreview = false },
+            onCaptionChange = { photoCaption = it },
+            onSend = { finalCaption ->
+                photoCaption = finalCaption
+                val finalPollQ = if (showPollEditor && isPollValidPreview) pollQuestion.trim() else ""
+                val finalPollOpts = if (showPollEditor && isPollValidPreview) cleanPollOptionsPreview else emptyList()
+                if (!hasPhotoEdits) {
+                    showFullZoomPreview = false
+                    onPublish(false, textContent, gradientIdx, fontIdx, studioSource, finalCaption, finalPollQ, finalPollOpts)
+                } else if (bakedUpToDate && !bakedPhotoBase64.isNullOrBlank()) {
+                    showFullZoomPreview = false
+                    onPublish(false, textContent, gradientIdx, fontIdx, bakedPhotoBase64, finalCaption, finalPollQ, finalPollOpts)
+                } else {
+                    isBakingForPublish = true
+                    scope.launch {
+                        val baked = ImageUtils.applyColorMatrixAndVignetteToBase64(
+                            sourceBase64 = studioSource,
+                            matrixValues = buildCombinedColorMatrix(appliedFilter, appliedIntensity, appliedAdjustments),
+                            vignetteStrength = appliedAdjustments.vignette,
+                            preset = ImagePreset.STATUS_PHOTO
+                        ) ?: studioSource
+                        bakedPhotoBase64 = baked
+                        bakedUpToDate = true
+                        isBakingForPublish = false
+                        showFullZoomPreview = false
+                        onPublish(false, textContent, gradientIdx, fontIdx, baked, finalCaption, finalPollQ, finalPollOpts)
+                    }
+                }
+            }
+        )
+    }
+
     if (showFilterEditor && !isTextMode && studioSource != null) {
         PhotoFilterEditorScreen(
             sourceBase64 = studioSource,

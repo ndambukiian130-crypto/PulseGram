@@ -284,6 +284,13 @@ class PulseGramViewModel(
         .map { list -> list.map { it.blockedUid }.toSet() }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptySet())
 
+    val currentDeviceId: String = com.example.data.ProfileLinkHelper.getOrCreateDeviceId(appCtx)
+
+    val devicesState: StateFlow<List<com.example.data.DeviceSession>> =
+        repository.observeDevices(currentUserId)
+            .catch { emit(emptyList()) }
+            .stateIn(viewModelScope, SharingStarted.WhileSubscribed(STOP_TIMEOUT_MILLIS), emptyList())
+
     val followingIdsState: StateFlow<Set<String>> =
         repository.observeFollowingIds(currentUserId)
             .catch { emit(emptySet()) }
@@ -921,6 +928,7 @@ class PulseGramViewModel(
             repository.ensureUserWorkspace()
                 .onSuccess {
                     workspaceReady = true
+                    repository.registerCurrentDevice(appCtx)
                     pendingFcmToken?.let { token ->
                         pendingFcmToken = null
                         repository.saveFcmToken(token)
@@ -1518,6 +1526,45 @@ class PulseGramViewModel(
                     )
                 }
                 .onFailure { emitToast(it.localizedMessage ?: "Failed to update Ghost Mode") }
+        }
+    }
+
+    fun updatePrivacyCheckupSettings(settings: com.example.data.PrivacyCheckupSettings) {
+        viewModelScope.launch {
+            repository.updatePrivacyCheckupSettings(settings)
+                .onSuccess {
+                    emitToast("Privacy Checkup saved (${settings.levelLabel})")
+                }
+                .onFailure {
+                    emitToast(it.localizedMessage ?: "Failed to update privacy settings")
+                }
+        }
+    }
+
+    fun updateAddMeSettings(settings: com.example.data.AddMeSettings) {
+        viewModelScope.launch {
+            repository.updateAddMeSettings(settings)
+                .onSuccess {
+                    emitToast("Adding methods updated (${settings.enabledCount}/3 on)")
+                }
+                .onFailure {
+                    emitToast(it.localizedMessage ?: "Failed to update adding methods")
+                }
+        }
+    }
+
+    fun removeDevice(deviceId: String) {
+        viewModelScope.launch {
+            repository.removeDevice(deviceId)
+                .onSuccess {
+                    emitToast(
+                        if (deviceId == currentDeviceId) "This device session was cleared"
+                        else "Device removed from your account"
+                    )
+                }
+                .onFailure {
+                    emitToast(it.localizedMessage ?: "Could not remove device")
+                }
         }
     }
 
@@ -2685,10 +2732,22 @@ class PulseGramViewModel(
     }
 
     fun addGroupMembers(chat: ChatThread, members: List<PublicProfile>, onDone: () -> Unit) {
+        val disallowed = members.filter { !it.allowAddByGroup }
+        val allowed = members.filter { it.allowAddByGroup }
+        if (allowed.isEmpty()) {
+            val name = disallowed.firstOrNull()?.displayName?.ifBlank { "This user" } ?: "Selected users"
+            emitToast("$name disabled being added via private groups.")
+            return
+        }
         viewModelScope.launch {
-            repository.addGroupMembers(chat, members)
+            repository.addGroupMembers(chat, allowed)
                 .onSuccess {
-                    emitToast("Members added")
+                    if (disallowed.isNotEmpty()) {
+                        val skippedNames = disallowed.joinToString(", ") { it.displayName.ifBlank { it.username } }
+                        emitToast("Members added (skipped $skippedNames — private group invites off)")
+                    } else {
+                        emitToast("Members added")
+                    }
                     onDone()
                 }
                 .onFailure { emitToast(it.localizedMessage ?: "Could not add members") }
@@ -3168,6 +3227,55 @@ class PulseGramViewModel(
 
     fun clearUsernameSearch() {
         _usernameSearchState.value = UsernameSearchState.Idle
+    }
+
+    fun openProfileFromLinkOrQr(
+        raw: String,
+        viaQr: Boolean,
+        onFound: (PublicProfile) -> Unit,
+        onError: ((String) -> Unit)? = null
+    ) {
+        val handle = com.example.data.ProfileLinkHelper.extractUsernameFromLink(raw)
+        if (handle == null) {
+            val msg = "Enter a valid PulseGram link or @username."
+            emitToast(msg)
+            onError?.invoke(msg)
+            return
+        }
+        viewModelScope.launch {
+            repository.findUserByExactUsername(handle)
+                .onSuccess { profile ->
+                    when {
+                        profile == null -> {
+                            val msg = "No user found for @$handle"
+                            emitToast(msg)
+                            onError?.invoke(msg)
+                        }
+                        profile.userId == currentUserId -> {
+                            onFound(profile)
+                        }
+                        profile.userId in blockedUidsState.value -> {
+                            val msg = "This user is unavailable."
+                            emitToast(msg)
+                            onError?.invoke(msg)
+                        }
+                        viaQr && !profile.allowAddByQr -> {
+                            val msg = "This user turned off adding by QR code or profile link."
+                            emitToast(msg)
+                            onError?.invoke(msg)
+                        }
+                        else -> {
+                            _knownProfilesMap.value = _knownProfilesMap.value + (profile.userId to profile)
+                            onFound(profile)
+                        }
+                    }
+                }
+                .onFailure { err ->
+                    val msg = err.localizedMessage ?: "Could not open profile"
+                    emitToast(msg)
+                    onError?.invoke(msg)
+                }
+        }
     }
 
     fun createPost(

@@ -187,7 +187,9 @@ fun AppContent(
     pendingNotificationChatId: String? = null,
     onPendingNotificationChatConsumed: () -> Unit = {},
     pendingIncomingCall: PulseNotificationHelper.IncomingCallIntentData? = null,
-    onPendingIncomingCallConsumed: () -> Unit = {}
+    onPendingIncomingCallConsumed: () -> Unit = {},
+    pendingProfileUsername: String? = null,
+    onPendingProfileUsernameConsumed: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val themePreferences = remember(context) { ThemePreferences(context.applicationContext) }
@@ -215,7 +217,9 @@ fun AppContent(
                     pendingNotificationChatId = pendingNotificationChatId,
                     onPendingNotificationChatConsumed = onPendingNotificationChatConsumed,
                     pendingIncomingCall = pendingIncomingCall,
-                    onPendingIncomingCallConsumed = onPendingIncomingCallConsumed
+                    onPendingIncomingCallConsumed = onPendingIncomingCallConsumed,
+                    pendingProfileUsername = pendingProfileUsername,
+                    onPendingProfileUsernameConsumed = onPendingProfileUsernameConsumed
                 )
             }
         }
@@ -230,7 +234,9 @@ private fun PulseGramMainHost(
     pendingNotificationChatId: String? = null,
     onPendingNotificationChatConsumed: () -> Unit = {},
     pendingIncomingCall: PulseNotificationHelper.IncomingCallIntentData? = null,
-    onPendingIncomingCallConsumed: () -> Unit = {}
+    onPendingIncomingCallConsumed: () -> Unit = {},
+    pendingProfileUsername: String? = null,
+    onPendingProfileUsernameConsumed: () -> Unit = {}
 ) {
     val viewModel: PulseGramViewModel = viewModel(
         key = currentUserId,
@@ -258,6 +264,7 @@ private fun PulseGramMainHost(
     val snackbarHostState = remember { SnackbarHostState() }
 
     val privateUserState by viewModel.privateUserState.collectAsStateWithLifecycle()
+    val devices by viewModel.devicesState.collectAsStateWithLifecycle()
     val myPublicProfile by viewModel.myPublicProfileState.collectAsStateWithLifecycle()
     val directory by viewModel.directoryState.collectAsStateWithLifecycle()
     val followingIds by viewModel.followingIdsState.collectAsStateWithLifecycle()
@@ -507,6 +514,23 @@ private fun PulseGramMainHost(
         onPendingNotificationChatConsumed()
     }
 
+    LaunchedEffect(pendingProfileUsername, lockCheckedOnLaunch, isAppLocked, biometricLockEnabled) {
+        val handle = pendingProfileUsername?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
+        if (!lockCheckedOnLaunch || (isAppLocked && biometricLockEnabled)) return@LaunchedEffect
+        viewModel.openProfileFromLinkOrQr(
+            raw = handle,
+            viaQr = true,
+            onFound = { profile ->
+                if (profile.userId == currentUserId) {
+                    currentTab = PulseTab.PROFILE
+                } else {
+                    inspectedUserProfile = profile
+                }
+            }
+        )
+        onPendingProfileUsernameConsumed()
+    }
+
     // (pendingIncomingCall handled above so full-screen incoming calls wake even over biometric lock)
 
     LaunchedEffect(openChat?.id, activeMessages, ghostModeEnabled) {
@@ -526,6 +550,7 @@ private fun PulseGramMainHost(
                 myProfile = myPublicProfile,
                 currentUserId = currentUserId,
                 ghostModeEnabled = ghostModeEnabled,
+                followingIds = followingIds,
                 recordingState = recordingState,
                 playbackState = playbackState,
                 onBack = {
@@ -727,6 +752,7 @@ private fun PulseGramMainHost(
                                             statuses = statuses,
                                             currentUserId = currentUserId,
                                             ghostModeEnabled = ghostModeEnabled,
+                                            followingIds = followingIds,
                                             onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                             pinnedChatIds = pinnedChatIds,
                                             customTags = customTags,
@@ -918,6 +944,40 @@ private fun PulseGramMainHost(
                                             },
                                             onToggleDarkTheme = { viewModel.toggleDarkTheme(it) },
                                             onToggleGhostMode = { viewModel.toggleGhostMode(it) },
+                                            privacySettings = remember(privateUser, myPublicProfile) {
+                                                if (privateUser != null) {
+                                                    com.example.data.PrivacyCheckupSettings.fromPrivateUser(privateUser)
+                                                } else {
+                                                    com.example.data.PrivacyCheckupSettings.fromPublicProfile(myPublicProfile)
+                                                }
+                                            },
+                                            onUpdatePrivacySettings = { settings ->
+                                                viewModel.updatePrivacyCheckupSettings(settings)
+                                            },
+                                            devices = devices,
+                                            currentDeviceId = viewModel.currentDeviceId,
+                                            addMeSettings = remember(privateUser, myPublicProfile) {
+                                                if (privateUser != null) {
+                                                    com.example.data.AddMeSettings.fromPrivateUser(privateUser)
+                                                } else {
+                                                    com.example.data.AddMeSettings.fromPublicProfile(myPublicProfile)
+                                                }
+                                            },
+                                            onRemoveDevice = { deviceId -> viewModel.removeDevice(deviceId) },
+                                            onUpdateAddMeSettings = { settings -> viewModel.updateAddMeSettings(settings) },
+                                            onOpenProfileByLink = { raw, viaQr ->
+                                                viewModel.openProfileFromLinkOrQr(
+                                                    raw = raw,
+                                                    viaQr = viaQr,
+                                                    onFound = { peer ->
+                                                        if (peer.userId == currentUserId) {
+                                                            currentTab = PulseTab.PROFILE
+                                                        } else {
+                                                            inspectedUserProfile = peer
+                                                        }
+                                                    }
+                                                )
+                                            },
                                             onToggleBiometricLock = { viewModel.toggleBiometricLock(it) },
                                             onToggleInteractionSounds = { viewModel.toggleInteractionSounds(it) },
                                             onToggleHapticFeedback = { viewModel.toggleHapticFeedback(it) },

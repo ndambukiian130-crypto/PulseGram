@@ -60,6 +60,13 @@ service cloud.firestore {
              data.ghostMode is bool &&
              (!('biometricLock' in data) || data.biometricLock is bool) &&
              (!('darkTheme' in data) || data.darkTheme is bool) &&
+             (!('lastSeenVisibility' in data) || data.lastSeenVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('onlineVisibility' in data) || data.onlineVisibility in ['everyone', 'same_as_last_seen']) &&
+             (!('profilePhotoVisibility' in data) || data.profilePhotoVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('aboutVisibility' in data) || data.aboutVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('allowAddByEmail' in data) || data.allowAddByEmail is bool) &&
+             (!('allowAddByQr' in data) || data.allowAddByQr is bool) &&
+             (!('allowAddByGroup' in data) || data.allowAddByGroup is bool) &&
              (!('pinnedChatIds' in data) || (data.pinnedChatIds is list && data.pinnedChatIds.size() <= 3 && (data.pinnedChatIds.size() == 0 || data.pinnedChatIds[0] is string))) &&
              (!('customTags' in data) || (data.customTags is list && data.customTags.size() <= 12)) &&
              (!('chatTagIds' in data) || data.chatTagIds is map) &&
@@ -80,11 +87,29 @@ service cloud.firestore {
              data.ghostMode is bool &&
              data.online is bool &&
              (!('lastSeenLabel' in data) || (data.lastSeenLabel is string && data.lastSeenLabel.size() <= 80)) &&
+             (!('lastSeenVisibility' in data) || data.lastSeenVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('onlineVisibility' in data) || data.onlineVisibility in ['everyone', 'same_as_last_seen']) &&
+             (!('profilePhotoVisibility' in data) || data.profilePhotoVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('aboutVisibility' in data) || data.aboutVisibility in ['everyone', 'followers', 'nobody']) &&
+             (!('allowAddByEmail' in data) || data.allowAddByEmail is bool) &&
+             (!('allowAddByQr' in data) || data.allowAddByQr is bool) &&
+             (!('allowAddByGroup' in data) || data.allowAddByGroup is bool) &&
              data.followersCount is int && data.followersCount >= 0 &&
              data.followingCount is int && data.followingCount >= 0 &&
              data.discoverable is bool &&
              data.createdAt is timestamp && data.createdAt <= request.time &&
              data.updatedAt is timestamp && data.updatedAt <= request.time;
+    }
+
+    function isValidDeviceSession(data) {
+      return data.deviceId is string && isValidId(data.deviceId) &&
+             data.deviceName is string && data.deviceName.size() >= 1 && data.deviceName.size() <= 80 &&
+             (!('manufacturer' in data) || (data.manufacturer is string && data.manufacturer.size() <= 60)) &&
+             (!('osVersion' in data) || (data.osVersion is string && data.osVersion.size() <= 40)) &&
+             (!('appVersion' in data) || (data.appVersion is string && data.appVersion.size() <= 40)) &&
+             (!('platform' in data) || data.platform in ['android', 'ios', 'web']) &&
+             data.lastActiveAt is timestamp && data.lastActiveAt <= request.time &&
+             data.createdAt is timestamp && data.createdAt <= request.time;
     }
 
     function isValidFollowEdge(data) {
@@ -302,13 +327,13 @@ service cloud.firestore {
       allow create: if isOwner(userId) && isValidId(userId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'username', 'ghostMode', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'email', 'displayName', 'username', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'fcmToken', 'ghostMode', 'biometricLock', 'darkTheme', 'pinnedChatIds', 'customTags', 'chatTagIds', 'chatThemes', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'email', 'displayName', 'username', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'fcmToken', 'ghostMode', 'biometricLock', 'darkTheme', 'lastSeenVisibility', 'onlineVisibility', 'profilePhotoVisibility', 'aboutVisibility', 'allowAddByEmail', 'allowAddByQr', 'allowAddByGroup', 'pinnedChatIds', 'customTags', 'chatTagIds', 'chatThemes', 'createdAt', 'updatedAt']) &&
                        isValidPrivateUser(incoming());
       allow update: if isOwner(userId) && isValidId(userId) &&
                        incoming().userId == existing().userId &&
                        incoming().createdAt == existing().createdAt &&
                        isValidPrivateUser(incoming()) &&
-                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'username', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'fcmToken', 'ghostMode', 'biometricLock', 'darkTheme', 'pinnedChatIds', 'customTags', 'chatTagIds', 'chatThemes', 'updatedAt']);
+                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'username', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'fcmToken', 'ghostMode', 'biometricLock', 'darkTheme', 'lastSeenVisibility', 'onlineVisibility', 'profilePhotoVisibility', 'aboutVisibility', 'allowAddByEmail', 'allowAddByQr', 'allowAddByGroup', 'pinnedChatIds', 'customTags', 'chatTagIds', 'chatThemes', 'updatedAt']);
       allow delete: if isOwner(userId) && isValidId(userId);
 
       match /following/{targetId} {
@@ -388,6 +413,22 @@ service cloud.firestore {
                          isValidActivityNotification(incoming());
         allow delete: if isOwner(userId) && isValidId(notificationId);
       }
+
+      match /devices/{deviceId} {
+        allow get: if isOwner(userId) && isValidId(deviceId);
+        allow list: if isOwner(userId);
+        allow create: if isOwner(userId) && isValidId(deviceId) &&
+                         incoming().deviceId == deviceId &&
+                         incoming().keys().hasAll(['deviceId', 'deviceName', 'lastActiveAt', 'createdAt']) &&
+                         incoming().keys().hasOnly(['deviceId', 'deviceName', 'manufacturer', 'osVersion', 'appVersion', 'platform', 'lastActiveAt', 'createdAt']) &&
+                         isValidDeviceSession(incoming());
+        allow update: if isOwner(userId) && isValidId(deviceId) &&
+                         incoming().deviceId == existing().deviceId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().diff(existing()).affectedKeys().hasOnly(['deviceName', 'manufacturer', 'osVersion', 'appVersion', 'platform', 'lastActiveAt']) &&
+                         isValidDeviceSession(incoming());
+        allow delete: if isOwner(userId) && isValidId(deviceId);
+      }
     }
 
     // 2. Public User Directory (no raw PII; no enumeration — exact UID get via username reservation only)
@@ -397,7 +438,7 @@ service cloud.firestore {
       allow create: if isOwner(profileId) && isValidId(profileId) &&
                        incoming().userId == request.auth.uid &&
                        incoming().keys().hasAll(['userId', 'displayName', 'username', 'ghostMode', 'online', 'followersCount', 'followingCount', 'discoverable', 'createdAt', 'updatedAt']) &&
-                       incoming().keys().hasOnly(['userId', 'displayName', 'username', 'emailHash', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'ghostMode', 'online', 'lastSeenLabel', 'followersCount', 'followingCount', 'discoverable', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'displayName', 'username', 'emailHash', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'ghostMode', 'online', 'lastSeenLabel', 'lastSeenVisibility', 'onlineVisibility', 'profilePhotoVisibility', 'aboutVisibility', 'allowAddByEmail', 'allowAddByQr', 'allowAddByGroup', 'followersCount', 'followingCount', 'discoverable', 'createdAt', 'updatedAt']) &&
                        isValidPublicProfile(incoming());
       allow update: if isSignedIn() && isValidId(profileId) &&
                        incoming().userId == existing().userId &&
@@ -405,7 +446,7 @@ service cloud.firestore {
                        isValidPublicProfile(incoming()) && (
                          (
                            isOwner(profileId) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'emailHash', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'ghostMode', 'online', 'lastSeenLabel', 'followingCount', 'discoverable', 'updatedAt'])
+                           incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'username', 'emailHash', 'bio', 'about', 'avatarBase64', 'bannerBase64', 'ghostMode', 'online', 'lastSeenLabel', 'lastSeenVisibility', 'onlineVisibility', 'profilePhotoVisibility', 'aboutVisibility', 'allowAddByEmail', 'allowAddByQr', 'allowAddByGroup', 'followingCount', 'discoverable', 'updatedAt'])
                          ) ||
                          (
                            incoming().diff(existing()).affectedKeys().hasOnly(['followersCount', 'updatedAt']) &&

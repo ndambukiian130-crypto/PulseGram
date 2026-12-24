@@ -133,6 +133,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
@@ -159,6 +160,7 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import kotlin.math.abs
 import kotlin.math.sin
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
 import kotlinx.coroutines.launch
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -170,9 +172,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import com.example.R
 import com.example.data.ActiveLocationShare
 import com.example.data.AttachmentReadResult
 import com.example.data.ChatMessage
+import com.example.data.CustomPhotoFilterStore
 import com.example.data.LiveCoords
 import com.example.data.ChatThemeConfig
 import com.example.data.ChatThread
@@ -183,6 +187,14 @@ import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.MediaBudget
 import com.example.data.PendingMessage
+import com.example.data.PhotoAdjustments
+import com.example.data.PhotoFilter
+import com.example.data.PreparedFileAttachment
+import com.example.data.PrivacyVisibilityResolver
+import com.example.data.buildCombinedColorMatrix
+import com.example.data.buildCombinedComposeColorFilter
+import com.example.data.formatFilterBadgeLabel
+import com.example.data.hasActivePhotoEdits
 import com.example.data.reconcilePendingMessages
 import com.example.data.PublicProfile
 import com.example.data.PulseE2eeCrypto
@@ -190,7 +202,10 @@ import com.example.data.VoicePlaybackState
 import com.example.data.VoiceRecordingState
 import com.example.ui.components.FullScreenImageLightbox
 import com.example.ui.components.GhostIcon
+import com.example.ui.components.MediaPreSendPreviewDialog
 import com.example.ui.components.MessageStatusCheckmarks
+import com.example.ui.components.PhotoVignetteOverlay
+import com.example.ui.components.PreSendPreviewTarget
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
 import com.example.ui.components.formatTimeHHMM
@@ -217,6 +232,7 @@ fun ChatThreadScreen(
     myProfile: PublicProfile?,
     currentUserId: String,
     ghostModeEnabled: Boolean,
+    followingIds: Set<String> = emptySet(),
     recordingState: VoiceRecordingState,
     playbackState: VoicePlaybackState,
     onBack: () -> Unit,
@@ -273,6 +289,17 @@ fun ChatThreadScreen(
     val listState = rememberLazyListState()
     var inputText by remember { mutableStateOf("") }
     var pendingImageBase64 by remember { mutableStateOf<String?>(null) }
+    var pendingImageBakedBase64 by remember { mutableStateOf<String?>(null) }
+    var pendingImageBakedUpToDate by remember { mutableStateOf(true) }
+    var pendingImageFilter by remember { mutableStateOf(PhotoFilter.ORIGINAL) }
+    var pendingImageIntensity by remember { mutableFloatStateOf(1f) }
+    var pendingImageAdjustments by remember { mutableStateOf(PhotoAdjustments.NEUTRAL) }
+    var pendingImageCustomFilters by remember { mutableStateOf(CustomPhotoFilterStore.loadAll(context)) }
+    var pendingImageCustomFilterId by remember { mutableStateOf<String?>(null) }
+    var pendingImageCustomFilterName by remember { mutableStateOf<String?>(null) }
+    var showChatFilterEditor by remember { mutableStateOf(false) }
+    var isBakingChatPhoto by remember { mutableStateOf(false) }
+    var pendingFileAttachment by remember { mutableStateOf<PreparedFileAttachment?>(null) }
     var isCompressingPhoto by remember { mutableStateOf(false) }
     var previewPendingPhoto by remember { mutableStateOf(false) }
     var showThemeSheet by remember { mutableStateOf(false) }
@@ -406,6 +433,13 @@ fun ChatThreadScreen(
         }
     }
 
+    val peerOnlineVisible = !chat.groupChat && PrivacyVisibilityResolver.shouldShowOnlineDot(
+        target = peerProfile,
+        viewerUid = currentUserId,
+        viewerFollowingIds = followingIds,
+        viewerGhostMode = ghostModeEnabled
+    )
+
     val headerSubtitle = when {
         activeTypers.isNotEmpty() -> {
             if (!chat.groupChat) "typing..."
@@ -417,9 +451,12 @@ fun ChatThreadScreen(
             } else "${activeTypers.size} people typing..."
         }
         chat.groupChat -> "${chat.participantIds.size} members • Tap info to manage"
-        ghostModeEnabled || peerProfile?.ghostMode == true -> "Private mode"
-        peerProfile?.online == true -> "Online"
-        else -> peerProfile?.lastSeenLabel?.ifBlank { "Offline" } ?: "Offline"
+        else -> PrivacyVisibilityResolver.visiblePresenceSubtitle(
+            target = peerProfile,
+            viewerUid = currentUserId,
+            viewerFollowingIds = followingIds,
+            viewerGhostMode = ghostModeEnabled
+        )
     }
 
     var pendingCallVideo by remember { mutableStateOf<Boolean?>(null) }
@@ -476,6 +513,14 @@ fun ChatThreadScreen(
                 }
                 if (compressed != null) {
                     pendingImageBase64 = compressed
+                    pendingImageBakedBase64 = compressed
+                    pendingImageBakedUpToDate = true
+                    pendingImageFilter = PhotoFilter.ORIGINAL
+                    pendingImageIntensity = 1f
+                    pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                    pendingImageCustomFilterId = null
+                    pendingImageCustomFilterName = null
+                    previewPendingPhoto = true
                 } else {
                     onToast("Could not compress selected image")
                 }
@@ -494,19 +539,7 @@ fun ChatThreadScreen(
             }
             when (result) {
                 is AttachmentReadResult.Ready -> {
-                    val att = result.attachment
-                    onSendFileMessage(
-                        att.fileBase64,
-                        att.fileName,
-                        att.mimeType,
-                        att.fileSize,
-                        att.messageType,
-                        inputText,
-                        replyTarget?.id,
-                        replyTarget?.text?.ifBlank { att.fileName }
-                    )
-                    inputText = ""
-                    replyTarget = null
+                    pendingFileAttachment = result.attachment
                     showEmojiDrawer = false
                 }
                 is AttachmentReadResult.TooLarge -> {
@@ -663,9 +696,17 @@ fun ChatThreadScreen(
                         PulseAvatar(
                             name = chatTitle,
                             colorSeed = if (chat.groupChat) chat.id else (peerId ?: chat.id),
-                            avatarBase64 = if (chat.groupChat) chat.groupAvatarBase64 else (peerProfile?.avatarBase64 ?: ""),
+                            avatarBase64 = if (chat.groupChat) {
+                                chat.groupAvatarBase64
+                            } else {
+                                PrivacyVisibilityResolver.visibleAvatarBase64(
+                                    target = peerProfile,
+                                    viewerUid = currentUserId,
+                                    viewerFollowingIds = followingIds
+                                )
+                            },
                             size = 40.dp,
-                            online = !ghostModeEnabled && !chat.groupChat && peerProfile != null && !peerProfile.ghostMode && peerProfile.online,
+                            online = peerOnlineVisible,
                             isGroup = chat.groupChat
                         )
                         Spacer(modifier = Modifier.width(12.dp))
@@ -690,7 +731,7 @@ fun ChatThreadScreen(
                                 Text(
                                     text = headerSubtitle,
                                     style = MaterialTheme.typography.bodySmall,
-                                    color = if (activeTypers.isNotEmpty() || (!ghostModeEnabled && !chat.groupChat && peerProfile?.ghostMode != true && peerProfile?.online == true)) {
+                                    color = if (activeTypers.isNotEmpty() || peerOnlineVisible) {
                                         MaterialTheme.colorScheme.primary
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
@@ -1055,6 +1096,30 @@ fun ChatThreadScreen(
                         val estimatedKb = remember(b64) {
                             ((b64.length * 3L) / 4L / 1024L).coerceAtLeast(1L)
                         }
+                        val hasPendingEdits = hasActivePhotoEdits(
+                            pendingImageFilter,
+                            pendingImageIntensity,
+                            pendingImageAdjustments
+                        )
+                        val thumbColorFilter = remember(
+                            pendingImageFilter,
+                            pendingImageIntensity,
+                            pendingImageAdjustments
+                        ) {
+                            buildCombinedComposeColorFilter(
+                                pendingImageFilter,
+                                pendingImageIntensity,
+                                pendingImageAdjustments
+                            )
+                        }
+                        val filterLabel = if (hasPendingEdits) {
+                            formatFilterBadgeLabel(
+                                pendingImageFilter,
+                                pendingImageIntensity,
+                                pendingImageAdjustments,
+                                pendingImageCustomFilterName
+                            )
+                        } else null
                         Surface(
                             color = MaterialTheme.colorScheme.surfaceContainer,
                             modifier = Modifier.fillMaxWidth()
@@ -1076,19 +1141,26 @@ fun ChatThreadScreen(
                                         imageBase64 = b64,
                                         contentDescription = "Preview selected photo attachment",
                                         contentScale = ContentScale.Crop,
+                                        colorFilter = thumbColorFilter,
+                                        modifier = Modifier.fillMaxSize()
+                                    )
+                                    PhotoVignetteOverlay(
+                                        strength = pendingImageAdjustments.vignette,
                                         modifier = Modifier.fillMaxSize()
                                     )
                                 }
                                 Spacer(modifier = Modifier.width(12.dp))
                                 Column(modifier = Modifier.weight(1f)) {
                                     Text(
-                                        text = "Photo ready to send",
+                                        text = if (filterLabel != null) "Photo ready • $filterLabel" else "Photo ready to send",
                                         style = MaterialTheme.typography.labelLarge,
-                                        color = MaterialTheme.colorScheme.onSurface
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                     Spacer(modifier = Modifier.height(2.dp))
                                     Text(
-                                        text = "${estimatedKb} KB • Compressed under 350 KB • Tap to preview",
+                                        text = "${estimatedKb} KB • Tap to zoom & edit filters",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                         maxLines = 2,
@@ -1096,7 +1168,17 @@ fun ChatThreadScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { pendingImageBase64 = null },
+                                    onClick = {
+                                        pendingImageBase64 = null
+                                        pendingImageBakedBase64 = null
+                                        pendingImageBakedUpToDate = true
+                                        pendingImageFilter = PhotoFilter.ORIGINAL
+                                        pendingImageIntensity = 1f
+                                        pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                                        pendingImageCustomFilterId = null
+                                        pendingImageCustomFilterName = null
+                                        previewPendingPhoto = false
+                                    },
                                     modifier = Modifier.testTag("remove_pending_photo_button")
                                 ) {
                                     Icon(Icons.Filled.Close, contentDescription = "Remove photo")
@@ -1134,12 +1216,17 @@ fun ChatThreadScreen(
                 }
 
                 val canSend = inputText.isNotBlank() || pendingImageBase64 != null
-                val showSendButton = canSend && !recordingState.isRecording
+                val showSendButton = canSend && !recordingState.isRecording && !isBakingChatPhoto
                 val sendCurrentMessage: () -> Unit = {
                     if (showSendButton) {
                         val now = android.os.SystemClock.elapsedRealtime()
                         val textSnap = inputText
                         val imageSnap = pendingImageBase64
+                        val bakedSnap = pendingImageBakedBase64
+                        val bakedReady = pendingImageBakedUpToDate
+                        val filterSnap = pendingImageFilter
+                        val intensitySnap = pendingImageIntensity
+                        val adjustmentsSnap = pendingImageAdjustments
                         val replyIdSnap = replyTarget?.id
                         val replyPreviewSnap = replyTarget?.text?.ifBlank { "Photo" }
                         val fingerprint = "${chat.id}|${textSnap.trim()}|${imageSnap?.hashCode() ?: 0}"
@@ -1147,16 +1234,40 @@ fun ChatThreadScreen(
                             lastSendClickMs = now
                             lastSendFingerprint = fingerprint
                             pttHaptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                            val needsBake = imageSnap != null &&
+                                hasActivePhotoEdits(filterSnap, intensitySnap, adjustmentsSnap) &&
+                                !bakedReady
                             inputText = ""
                             pendingImageBase64 = null
+                            pendingImageBakedBase64 = null
+                            pendingImageBakedUpToDate = true
+                            pendingImageFilter = PhotoFilter.ORIGINAL
+                            pendingImageIntensity = 1f
+                            pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                            pendingImageCustomFilterId = null
+                            pendingImageCustomFilterName = null
                             replyTarget = null
                             showEmojiDrawer = false
-                            onSendMessage(
-                                textSnap,
-                                imageSnap,
-                                replyIdSnap,
-                                replyPreviewSnap
-                            )
+                            if (needsBake && imageSnap != null) {
+                                isBakingChatPhoto = true
+                                scope.launch {
+                                    val finalImage = ImageUtils.applyColorMatrixAndVignetteToBase64(
+                                        sourceBase64 = imageSnap,
+                                        matrixValues = buildCombinedColorMatrix(filterSnap, intensitySnap, adjustmentsSnap),
+                                        vignetteStrength = adjustmentsSnap.vignette,
+                                        preset = ImagePreset.CHAT_PHOTO
+                                    ) ?: imageSnap
+                                    isBakingChatPhoto = false
+                                    onSendMessage(textSnap, finalImage, replyIdSnap, replyPreviewSnap)
+                                }
+                            } else {
+                                val finalImage = if (imageSnap != null && hasActivePhotoEdits(filterSnap, intensitySnap, adjustmentsSnap) && !bakedSnap.isNullOrBlank()) {
+                                    bakedSnap
+                                } else {
+                                    imageSnap
+                                }
+                                onSendMessage(textSnap, finalImage, replyIdSnap, replyPreviewSnap)
+                            }
                         }
                     }
                 }
@@ -2141,11 +2252,168 @@ fun ChatThreadScreen(
         )
     }
 
-    if (previewPendingPhoto && pendingImageBase64 != null) {
-        FullScreenImageLightbox(
-            imageBase64 = pendingImageBase64.orEmpty(),
-            caption = inputText.ifBlank { "Photo preview (compressed)" },
-            onDismiss = { previewPendingPhoto = false }
+    val currentPendingImage = pendingImageBase64
+    if (previewPendingPhoto && !showChatFilterEditor && currentPendingImage != null) {
+        val estimatedKb = remember(currentPendingImage) {
+            ((currentPendingImage.length * 3L) / 4L / 1024L).coerceAtLeast(1L)
+        }
+        MediaPreSendPreviewDialog(
+            target = PreSendPreviewTarget.ImagePreview(
+                imageBase64 = currentPendingImage,
+                title = stringResource(R.string.preview_image_title),
+                subtitle = "$estimatedKb KB • Pinch or double-tap to zoom",
+                sendLabel = stringResource(R.string.preview_send_action),
+                showFilters = true,
+                initialCaption = inputText,
+                captionPlaceholder = stringResource(R.string.preview_caption_placeholder),
+                replyPreview = replyTarget?.text?.ifBlank { "Photo" },
+                selectedFilter = pendingImageFilter,
+                selectedIntensity = pendingImageIntensity,
+                selectedAdjustments = pendingImageAdjustments,
+                selectedCustomFilterId = pendingImageCustomFilterId,
+                selectedCustomFilterName = pendingImageCustomFilterName,
+                customFilters = pendingImageCustomFilters,
+                onSelectFilter = { filter ->
+                    pendingImageFilter = filter
+                    pendingImageIntensity = 1f
+                    pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                    pendingImageCustomFilterId = null
+                    pendingImageCustomFilterName = null
+                    pendingImageBakedUpToDate = (filter == PhotoFilter.ORIGINAL)
+                    if (filter == PhotoFilter.ORIGINAL) {
+                        pendingImageBakedBase64 = currentPendingImage
+                    }
+                },
+                onSelectCustomFilter = { saved ->
+                    pendingImageFilter = saved.baseFilter
+                    pendingImageIntensity = saved.intensity
+                    pendingImageAdjustments = saved.adjustments
+                    pendingImageCustomFilterId = saved.id
+                    pendingImageCustomFilterName = saved.name
+                    pendingImageBakedUpToDate = false
+                },
+                onOpenStudio = {
+                    previewPendingPhoto = false
+                    showChatFilterEditor = true
+                },
+                isSending = isBakingChatPhoto
+            ),
+            onDismiss = { previewPendingPhoto = false },
+            onCaptionChange = { inputText = it },
+            onSend = { finalCaption ->
+                val hasEdits = hasActivePhotoEdits(
+                    pendingImageFilter,
+                    pendingImageIntensity,
+                    pendingImageAdjustments
+                )
+                val replyIdSnap = replyTarget?.id
+                val replyPreviewSnap = replyTarget?.text?.ifBlank { "Photo" }
+                val filterSnap = pendingImageFilter
+                val intensitySnap = pendingImageIntensity
+                val adjustmentsSnap = pendingImageAdjustments
+                val bakedSnap = pendingImageBakedBase64
+                val bakedReady = pendingImageBakedUpToDate
+
+                if (!hasEdits || (bakedReady && !bakedSnap.isNullOrBlank())) {
+                    val payload = if (hasEdits && !bakedSnap.isNullOrBlank()) bakedSnap else currentPendingImage
+                    previewPendingPhoto = false
+                    inputText = ""
+                    pendingImageBase64 = null
+                    pendingImageBakedBase64 = null
+                    pendingImageBakedUpToDate = true
+                    pendingImageFilter = PhotoFilter.ORIGINAL
+                    pendingImageIntensity = 1f
+                    pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                    pendingImageCustomFilterId = null
+                    pendingImageCustomFilterName = null
+                    replyTarget = null
+                    showEmojiDrawer = false
+                    onSendMessage(finalCaption, payload, replyIdSnap, replyPreviewSnap)
+                } else {
+                    isBakingChatPhoto = true
+                    scope.launch {
+                        val baked = ImageUtils.applyColorMatrixAndVignetteToBase64(
+                            sourceBase64 = currentPendingImage,
+                            matrixValues = buildCombinedColorMatrix(filterSnap, intensitySnap, adjustmentsSnap),
+                            vignetteStrength = adjustmentsSnap.vignette,
+                            preset = ImagePreset.CHAT_PHOTO
+                        ) ?: currentPendingImage
+                        isBakingChatPhoto = false
+                        previewPendingPhoto = false
+                        inputText = ""
+                        pendingImageBase64 = null
+                        pendingImageBakedBase64 = null
+                        pendingImageBakedUpToDate = true
+                        pendingImageFilter = PhotoFilter.ORIGINAL
+                        pendingImageIntensity = 1f
+                        pendingImageAdjustments = PhotoAdjustments.NEUTRAL
+                        pendingImageCustomFilterId = null
+                        pendingImageCustomFilterName = null
+                        replyTarget = null
+                        showEmojiDrawer = false
+                        onSendMessage(finalCaption, baked, replyIdSnap, replyPreviewSnap)
+                    }
+                }
+            }
+        )
+    }
+
+    if (showChatFilterEditor && currentPendingImage != null) {
+        PhotoFilterEditorScreen(
+            sourceBase64 = currentPendingImage,
+            initialFilter = pendingImageFilter,
+            initialIntensity = pendingImageIntensity,
+            initialAdjustments = pendingImageAdjustments,
+            initialCustomFilterName = pendingImageCustomFilterName,
+            preset = ImagePreset.CHAT_PHOTO,
+            previewAspectRatio = 4f / 5f,
+            title = stringResource(R.string.photo_studio_title),
+            onCancel = {
+                showChatFilterEditor = false
+                previewPendingPhoto = true
+            },
+            onCustomFiltersChanged = { pendingImageCustomFilters = it },
+            onApplyFilter = { nextBase64, filter, intensity, adjustments, customName ->
+                pendingImageBakedBase64 = nextBase64
+                pendingImageBakedUpToDate = true
+                pendingImageFilter = filter
+                pendingImageIntensity = intensity
+                pendingImageAdjustments = adjustments
+                pendingImageCustomFilterName = customName
+                pendingImageCustomFilterId = pendingImageCustomFilters.firstOrNull { it.name == customName }?.id
+                showChatFilterEditor = false
+                previewPendingPhoto = true
+            }
+        )
+    }
+
+    pendingFileAttachment?.let { att ->
+        MediaPreSendPreviewDialog(
+            target = PreSendPreviewTarget.DocumentPreview(
+                attachment = att,
+                sendLabel = stringResource(R.string.preview_send_action),
+                initialCaption = inputText,
+                captionPlaceholder = stringResource(R.string.preview_caption_placeholder),
+                replyPreview = replyTarget?.text?.ifBlank { att.fileName }
+            ),
+            onDismiss = { pendingFileAttachment = null },
+            onCaptionChange = { inputText = it },
+            onSend = { finalCaption ->
+                onSendFileMessage(
+                    att.fileBase64,
+                    att.fileName,
+                    att.mimeType,
+                    att.fileSize,
+                    att.messageType,
+                    finalCaption,
+                    replyTarget?.id,
+                    replyTarget?.text?.ifBlank { att.fileName }
+                )
+                pendingFileAttachment = null
+                inputText = ""
+                replyTarget = null
+                showEmojiDrawer = false
+            }
         )
     }
 

@@ -9,6 +9,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.mutableStateOf
 import androidx.fragment.app.FragmentActivity
+import com.example.data.ProfileLinkHelper
 import com.example.notifications.PulseNotificationHelper
 import com.example.ui.AppContent
 
@@ -16,6 +17,7 @@ class MainActivity : FragmentActivity() {
 
     private val pendingNotificationChatId = mutableStateOf<String?>(null)
     private val pendingIncomingCall = mutableStateOf<PulseNotificationHelper.IncomingCallIntentData?>(null)
+    private val pendingProfileUsername = mutableStateOf<String?>(null)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -31,7 +33,9 @@ class MainActivity : FragmentActivity() {
                 pendingNotificationChatId = pendingNotificationChatId.value,
                 onPendingNotificationChatConsumed = { pendingNotificationChatId.value = null },
                 pendingIncomingCall = pendingIncomingCall.value,
-                onPendingIncomingCallConsumed = { pendingIncomingCall.value = null }
+                onPendingIncomingCallConsumed = { pendingIncomingCall.value = null },
+                pendingProfileUsername = pendingProfileUsername.value,
+                onPendingProfileUsernameConsumed = { pendingProfileUsername.value = null }
             )
         }
     }
@@ -57,6 +61,14 @@ class MainActivity : FragmentActivity() {
         val targetChatId = PulseNotificationHelper.extractChatIdFromIntent(intent)
         if (!targetChatId.isNullOrBlank()) {
             pendingNotificationChatId.value = targetChatId
+            return
+        }
+        val deepLinkData = intent?.dataString
+        if (!deepLinkData.isNullOrBlank()) {
+            val handle = ProfileLinkHelper.extractUsernameFromLink(deepLinkData)
+            if (!handle.isNullOrBlank()) {
+                pendingProfileUsername.value = handle
+            }
         }
     }
 }

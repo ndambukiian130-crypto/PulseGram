@@ -97,6 +97,7 @@ import com.example.data.ChatThread
 import com.example.data.ImagePreset
 import com.example.data.ImageUtils
 import com.example.data.MessageSearchHit
+import com.example.data.PrivacyVisibilityResolver
 import com.example.data.PublicProfile
 import com.example.data.SearchContentFilter
 import com.example.data.StatusStory
@@ -123,6 +124,7 @@ fun ChatsTabScreen(
     statuses: List<StatusStory>,
     currentUserId: String,
     ghostModeEnabled: Boolean,
+    followingIds: Set<String> = emptySet(),
     pinnedChatIds: List<String> = emptyList(),
     customTags: List<ChatTag> = emptyList(),
     chatTagIds: Map<String, List<String>> = emptyMap(),
@@ -704,9 +706,22 @@ fun ChatsTabScreen(
                         chat = chat,
                         title = result.title,
                         peerHandle = result.handle,
-                        avatarBase64 = if (chat.groupChat) chat.groupAvatarBase64 else (peerProfile?.avatarBase64 ?: ""),
+                        avatarBase64 = if (chat.groupChat) {
+                            chat.groupAvatarBase64
+                        } else {
+                            PrivacyVisibilityResolver.visibleAvatarBase64(
+                                target = peerProfile,
+                                viewerUid = currentUserId,
+                                viewerFollowingIds = followingIds
+                            )
+                        },
                         colorSeed = if (chat.groupChat) chat.id else (peerId ?: chat.id),
-                        peerOnline = !ghostModeEnabled && !chat.groupChat && peerProfile != null && !peerProfile.ghostMode && peerProfile.online,
+                        peerOnline = !chat.groupChat && PrivacyVisibilityResolver.shouldShowOnlineDot(
+                            target = peerProfile,
+                            viewerUid = currentUserId,
+                            viewerFollowingIds = followingIds,
+                            viewerGhostMode = ghostModeEnabled
+                        ),
                         currentUserId = currentUserId,
                         ghostModeEnabled = ghostModeEnabled,
                         directoryById = directoryById,
@@ -1129,9 +1144,18 @@ fun ChatsTabScreen(
                                     PulseAvatar(
                                         name = user.displayName,
                                         colorSeed = user.userId,
-                                        avatarBase64 = user.avatarBase64,
+                                        avatarBase64 = PrivacyVisibilityResolver.visibleAvatarBase64(
+                                            target = user,
+                                            viewerUid = currentUserId,
+                                            viewerFollowingIds = followingIds
+                                        ),
                                         size = 46.dp,
-                                        online = !ghostModeEnabled && !user.ghostMode && user.online
+                                        online = PrivacyVisibilityResolver.shouldShowOnlineDot(
+                                            target = user,
+                                            viewerUid = currentUserId,
+                                            viewerFollowingIds = followingIds,
+                                            viewerGhostMode = ghostModeEnabled
+                                        )
                                     )
                                     Spacer(modifier = Modifier.width(12.dp))
                                     Column(modifier = Modifier.weight(1f)) {
@@ -1140,8 +1164,13 @@ fun ChatsTabScreen(
                                             style = MaterialTheme.typography.titleSmall,
                                             color = MaterialTheme.colorScheme.onSurface
                                         )
+                                        val visibleAbout = PrivacyVisibilityResolver.visibleAbout(
+                                            target = user,
+                                            viewerUid = currentUserId,
+                                            viewerFollowingIds = followingIds
+                                        )
                                         Text(
-                                            text = "@${user.username} • ${user.about}",
+                                            text = if (visibleAbout.isNotBlank()) "@${user.username} • $visibleAbout" else "@${user.username}",
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                                             maxLines = 1,

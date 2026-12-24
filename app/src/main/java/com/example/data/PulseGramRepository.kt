@@ -618,6 +618,22 @@ class PulseGramRepository(
         )
     }
 
+    fun observeDevices(userId: String): Flow<List<DeviceSession>> = flow {
+        val uid = requireUserId()
+        check(uid == userId)
+        val path = "users/$uid/devices"
+        emitAll(
+            db.collection("users").document(uid).collection("devices")
+                .limit(50)
+                .snapshots()
+                .map { snap ->
+                    snap.toObjects(DeviceSession::class.java, DocumentSnapshot.ServerTimestampBehavior.ESTIMATE)
+                        .sortedByDescending { it.lastActiveAt?.toDate()?.time ?: 0L }
+                }
+                .logFirestoreErrors(uid, OperationType.LIST, path)
+        )
+    }
+
     fun observeComments(userId: String, postId: String): Flow<List<PostComment>> = flow {
         val uid = requireUserId()
         check(uid == userId)
@@ -866,6 +882,102 @@ class PulseGramRepository(
             throw e
         } catch (e: Exception) {
             handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updatePrivacyCheckupSettings(settings: PrivacyCheckupSettings): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+            val fields = settings.toFirestoreMap() + ("updatedAt" to FieldValue.serverTimestamp())
+            val batch = db.batch()
+            docPath = userRef.path
+            batch.update(userRef, fields)
+            batch.update(publicRef, fields)
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun updateAddMeSettings(settings: AddMeSettings): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}"
+        return try {
+            val uid = requireUserId()
+            val userRef = db.collection("users").document(uid)
+            val publicRef = db.collection("public_profiles").document(uid)
+            val fields = settings.toFirestoreMap() + ("updatedAt" to FieldValue.serverTimestamp())
+            val batch = db.batch()
+            docPath = userRef.path
+            batch.update(userRef, fields)
+            batch.update(publicRef, fields)
+            batch.commit().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun registerCurrentDevice(context: android.content.Context): Result<String> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/devices"
+        return try {
+            val uid = requireUserId()
+            val deviceId = ProfileLinkHelper.getOrCreateDeviceId(context)
+            val ref = db.collection("users").document(uid).collection("devices").document(deviceId)
+            docPath = ref.path
+            val snapshot = ref.get().await()
+            val appVersion = com.example.BuildConfig.VERSION_NAME.ifBlank { "1.0" }.take(40)
+            val baseFields = mapOf(
+                "deviceName" to ProfileLinkHelper.currentDeviceName(),
+                "manufacturer" to ProfileLinkHelper.currentDeviceManufacturer().take(60),
+                "osVersion" to ProfileLinkHelper.currentOsVersion().take(40),
+                "appVersion" to appVersion,
+                "platform" to "android",
+                "lastActiveAt" to FieldValue.serverTimestamp()
+            )
+            if (snapshot.exists()) {
+                ref.update(baseFields).await()
+            } else {
+                ref.set(
+                    baseFields + mapOf(
+                        "deviceId" to deviceId,
+                        "createdAt" to FieldValue.serverTimestamp()
+                    )
+                ).await()
+            }
+            Result.success(deviceId)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.UPDATE, docPath)
+            Result.failure(e)
+        }
+    }
+
+    suspend fun removeDevice(deviceId: String): Result<Unit> {
+        var docPath = "users/${auth.currentUser?.uid ?: "unauthenticated"}/devices/$deviceId"
+        return try {
+            val uid = requireUserId()
+            val safeId = deviceId.trim()
+            require(safeId.isNotEmpty()) { "Invalid device id" }
+            val ref = db.collection("users").document(uid).collection("devices").document(safeId)
+            docPath = ref.path
+            ref.delete().await()
+            Result.success(Unit)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            handleFirestoreError(e, OperationType.DELETE, docPath)
             Result.failure(e)
         }
     }
@@ -1599,7 +1711,7 @@ class PulseGramRepository(
         return try {
             val uid = requireUserId()
             require(chat.groupChat && uid in chat.adminIds) { "Only group admins can add members" }
-            val toAdd = newMembers.filter { it.userId !in chat.participantIds }
+            val toAdd = newMembers.filter { it.userId !in chat.participantIds && it.allowAddByGroup }
             if (toAdd.isEmpty()) return Result.success(Unit)
 
             val updatedIds = (chat.participantIds + toAdd.map { it.userId }).distinct().take(50)

@@ -70,6 +70,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.example.R
 import com.example.data.FeedPost
 import com.example.data.PostVisibility
+import com.example.data.PrivacyVisibilityResolver
 import com.example.data.PublicProfile
 import com.example.ui.UsernameSearchState
 import com.example.ui.components.PulseAvatar
@@ -336,7 +337,14 @@ fun ExploreTabScreen(
                             UserDirectoryCard(
                                 user = found,
                                 isFollowing = found.userId in followingIds,
-                                showOnline = !ghostModeEnabled && !found.ghostMode && found.online,
+                                showOnline = PrivacyVisibilityResolver.shouldShowOnlineDot(
+                                    target = found,
+                                    viewerUid = currentUserId,
+                                    viewerFollowingIds = followingIds,
+                                    viewerGhostMode = ghostModeEnabled
+                                ),
+                                viewerUid = currentUserId,
+                                followingIds = followingIds,
                                 onCardClick = { onOpenUserProfile(found) },
                                 onToggleFollow = { onToggleFollow(found) },
                                 onMessageClick = { onMessageUser(found) }
@@ -404,7 +412,14 @@ fun ExploreTabScreen(
                             UserDirectoryCard(
                                 user = user,
                                 isFollowing = true,
-                                showOnline = !ghostModeEnabled && !user.ghostMode && user.online,
+                                showOnline = PrivacyVisibilityResolver.shouldShowOnlineDot(
+                                    target = user,
+                                    viewerUid = currentUserId,
+                                    viewerFollowingIds = followingIds,
+                                    viewerGhostMode = ghostModeEnabled
+                                ),
+                                viewerUid = currentUserId,
+                                followingIds = followingIds,
                                 onCardClick = { onOpenUserProfile(user) },
                                 onToggleFollow = { onToggleFollow(user) },
                                 onMessageClick = { onMessageUser(user) }
@@ -614,6 +629,8 @@ private fun UserDirectoryCard(
     user: PublicProfile,
     isFollowing: Boolean,
     showOnline: Boolean,
+    viewerUid: String,
+    followingIds: Set<String>,
     onCardClick: () -> Unit,
     onToggleFollow: () -> Unit,
     onMessageClick: () -> Unit
@@ -634,7 +651,11 @@ private fun UserDirectoryCard(
             PulseAvatar(
                 name = user.displayName,
                 colorSeed = user.userId,
-                avatarBase64 = user.avatarBase64,
+                avatarBase64 = PrivacyVisibilityResolver.visibleAvatarBase64(
+                    target = user,
+                    viewerUid = viewerUid,
+                    viewerFollowingIds = followingIds
+                ),
                 size = 56.dp,
                 online = showOnline
             )
@@ -654,8 +675,13 @@ private fun UserDirectoryCard(
                 overflow = TextOverflow.Ellipsis
             )
             Spacer(modifier = Modifier.height(6.dp))
+            val visibleAbout = PrivacyVisibilityResolver.visibleAbout(
+                target = user,
+                viewerUid = viewerUid,
+                viewerFollowingIds = followingIds
+            )
             Text(
-                text = user.bio.ifBlank { user.about },
+                text = user.bio.ifBlank { visibleAbout },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 maxLines = 2,

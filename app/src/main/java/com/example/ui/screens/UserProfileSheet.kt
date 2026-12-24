@@ -56,6 +56,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.data.FeedPost
+import com.example.data.PrivacyVisibilityResolver
 import com.example.data.PublicProfile
 import com.example.ui.components.PulseAvatar
 import com.example.ui.components.PulseMediaImage
@@ -88,6 +89,32 @@ fun UserProfileSheet(
         posts.filter { it.authorId == user.userId }
     }
     val postRows = remember(userPosts) { userPosts.chunked(3) }
+    val viewerUidForPrivacy = if (isSelf) user.userId else "__viewer__"
+    val viewerFollowingSet = remember(isFollowing, user.userId) {
+        if (isFollowing) setOf(user.userId) else emptySet()
+    }
+    val visibleAvatar = remember(user, isSelf, isFollowing) {
+        PrivacyVisibilityResolver.visibleAvatarBase64(
+            target = user,
+            viewerUid = viewerUidForPrivacy,
+            viewerFollowingIds = viewerFollowingSet
+        )
+    }
+    val visibleAbout = remember(user, isSelf, isFollowing) {
+        PrivacyVisibilityResolver.visibleAbout(
+            target = user,
+            viewerUid = viewerUidForPrivacy,
+            viewerFollowingIds = viewerFollowingSet
+        )
+    }
+    val showOnlineDot = remember(user, isSelf, isFollowing, ghostModeEnabled) {
+        PrivacyVisibilityResolver.shouldShowOnlineDot(
+            target = user,
+            viewerUid = viewerUidForPrivacy,
+            viewerFollowingIds = viewerFollowingSet,
+            viewerGhostMode = ghostModeEnabled
+        )
+    }
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -196,9 +223,9 @@ fun UserProfileSheet(
                         PulseAvatar(
                             name = user.displayName,
                             colorSeed = user.userId,
-                            avatarBase64 = user.avatarBase64,
+                            avatarBase64 = visibleAvatar,
                             size = 70.dp,
-                            online = !ghostModeEnabled && !user.ghostMode && user.online
+                            online = showOnlineDot
                         )
                     }
                 }
@@ -258,7 +285,7 @@ fun UserProfileSheet(
                             color = MaterialTheme.colorScheme.onSurface
                         )
                     }
-                    if (user.about.isNotBlank()) {
+                    if (visibleAbout.isNotBlank()) {
                         Spacer(modifier = Modifier.height(6.dp))
                         Surface(
                             shape = CircleShape,
@@ -266,7 +293,7 @@ fun UserProfileSheet(
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
                         ) {
                             Text(
-                                text = user.about,
+                                text = visibleAbout,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)

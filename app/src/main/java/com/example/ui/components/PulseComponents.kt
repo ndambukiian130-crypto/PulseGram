@@ -475,14 +475,19 @@ fun FullScreenImageLightbox(
                 .fillMaxSize()
                 .background(Color.Black.copy(alpha = 0.96f))
         ) {
-            PulseMediaImage(
-                imageBase64 = imageBase64,
-                contentDescription = caption.ifBlank { "Shared image preview" },
-                contentScale = ContentScale.Fit,
+            ZoomableMediaSurface(
+                resetKey = imageBase64.hashCode(),
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(16.dp)
-            )
+                    .padding(12.dp)
+            ) {
+                PulseMediaImage(
+                    imageBase64 = imageBase64,
+                    contentDescription = caption.ifBlank { "Shared image preview" },
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
             IconButton(
                 onClick = onDismiss,
                 modifier = Modifier
